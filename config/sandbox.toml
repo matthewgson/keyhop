@@ -1,0 +1,35 @@
+# For scripts/sandbox.sh: keys that nobody types, so the test and the person do not disturb each other.
+[start]
+grid = 'tap right-cmd'
+free = 'f13'
+hints = ['f19', 'twice right-cmd']
+[keys]
+change = {}
+alone = { right-ctrl = 'f18' }
+with-fn = { f16 = 'f17' }
+off = 'cmd-f16'
+[free]
+off-after = 1
+[free.keys]
+left = ''
+down = ''
+up = ''
+right = ['f16', 'l']      # Letters are only ever pressed once Keyhop has the keyboard.
+click = 'f17'
+right-click = ''
+faster = ''
+slower = ''
+wheel-down = ''
+wheel-up = ''
+wheel-left = ''
+wheel-right = ''
+exit = 'f18'
+[hints]
+keys = ['f16', 'f17']
+[grid]
+first = { cols = 1, rows = 1, keys = ['f17'] }
+second = { cols = 1, rows = 1, keys = ['f17'] }
+third = { cols = 2, rows = 1, keys = ['f17', 'c'] }
+[grid.keys]
+hide = 'f18'
+back = ''

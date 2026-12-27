@@ -1,0 +1,111 @@
+# Keyhop settings. A saved change applies the next time you open the grid or free mode.
+# A setting that is missing here has the value shown in Keyhop's own copy: `keyhop defaults`.
+#
+# Keys: a to z, 0 to 9, , . / ; ' [ ] \ - = `, space, tab, enter, backspace, esc, left, down, up, right,
+# f1 to f20. Modifiers: left- or right- followed by cmd, opt, ctrl or shift, and fn.
+# 'tap left-cmd' means pressing and letting go of it alone, and 'twice left-cmd' a double tap. A list gives
+# several keys: ['d', 'k'], and '' none. A key that you give to something new is taken from the old.
+
+[start]
+grid = 'tap left-cmd'       # also a key: 'f19', 'ctrl-opt-g'
+free = 'tap right-opt'
+hints = 'twice left-cmd'    # label everything that can be clicked in the front window
+
+# --- Keys that become others ------------------------------------------------------------------
+
+# Nothing by default. For example, Caps Lock as Control when held and Esc when pressed alone, and arrows on
+# h, j, k and l while the left Control key is held:
+#   change = { caps-lock = 'left-ctrl', left-ctrl = 'fn', right-cmd = 'right-opt' }
+#   alone = { left-ctrl = 'esc' }
+#   with-fn = { h = 'left', j = 'down', k = 'up', l = 'right' }
+#   without-keyhop = { caps-lock = 'esc', right-cmd = 'right-opt' }
+[keys]
+change = {}                 # everywhere, also in password fields
+alone = {}                  # modifiers that are another key when pressed and let go of alone. After `change`
+with-fn = {}                # what keys become while Fn is held
+without-keyhop = {}         # instead of `change` while Keyhop is not running
+off = []                    # shortcuts that do nothing: ['cmd-m', 'cmd-h']
+
+[keys.only]                 # more changes for one keyboard, by its name as `keyhop keyboards` shows it:
+                            # 'My Keyboard' = { esc = '`' }
+
+# --- Free mode: the keyboard is the mouse ----------------------------------------------------
+
+[free]
+speed = 300                 # points per second
+faster = 3                  # times this for every `faster` key held
+slower = 3                  # divided by this while `slower` is held
+smooth = 0.65               # how fast it starts and stops: 0.1 floats, 1 is instant
+wheel-speed = 800           # points per second
+wheel-faster = 4.4          # times this for every `faster` key held, divided by it for `slower`
+wheel-smooth = 0.26
+off-after = 20              # seconds without moving, scrolling or clicking; 0 = stay on
+
+[free.keys]
+left = 'h'
+down = 'j'
+up = 'k'
+right = 'l'
+click = 'space'             # held down, it drags
+right-click = 'g'
+middle-click = ''
+faster = ['s', 'd', 'f']    # the more of them, the faster
+slower = 'a'
+wheel-down = 'm'
+wheel-up = ','
+wheel-left = 'n'
+wheel-right = '.'
+exit = 'esc'
+
+# --- The grid: type a place -------------------------------------------------------------------
+
+# Each level divides the cell picked in the one before. `keys` names its cells row by row.
+[grid]
+first = { cols = 10, rows = 1, keys = 'ASDFG HJKL;' }
+second = { cols = 1, rows = 30, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
+third = { cols = 10, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
+
+[grid.keys]
+click = 'space'             # in the middle of what has been typed so far
+hold-to-right-click = 'right-opt'   # held during the last key or `click`
+back = 'backspace'
+hide = 'esc'                # with two keys typed, the pointer goes there, without a click
+screen-left = 'tap left-shift'      # the grid of another display
+screen-right = 'tap right-shift'
+
+# --- Hints: every button and link gets a label; type it to click ------------------------------
+
+# The grid's keys for right click, back and hide work here too. With Shift held, it is a Cmd-click: a
+# link opens in a new tab.
+[hints]
+keys = 'ASDFGHJKLXCVBN'     # what labels are made of
+
+# --- Timing, in milliseconds ------------------------------------------------------------------
+
+[timing]
+tap = 250                   # longest press that counts as a tap
+twice = 300                 # longest time between the two taps of a double tap
+again = 400                 # a click key of free mode once more within this: double click, then triple
+
+# --- Looks ------------------------------------------------------------------------------------
+
+[look]
+opacity = 1.0               # of the whole grid
+tint = 0.25                 # of the column colors
+lines = 0.5                 # between cells
+border = 3                  # width of the lines between columns
+fine-lines = 0.2            # between the cells of the last level
+text = 0.4                  # letter height, as part of a cell's height
+spread = 0.5                # between the two letters: 0 is a word, 1 fills the cell
+fine-text = 0.75
+font = 'JetBrainsMono-Light'        # Menlo, if this one is not installed
+colors = ['#2b8ac4', '#2f6bd0', '#4a55d6', '#6c4ad0', '#9043c2', '#b13fa6', '#c84480', '#d2525a', '#d56e3c', '#d18f2e']
+pick = '#ff950040'          # behind what has been picked
+dot = '#ff9500'             # where a click will land
+ring-size = 46              # around the pointer in free mode; 0 hides it
+ring = '#ff9500'
+ring-down = '#0a84ff'       # while a button is held
+label = '#ffd60af2'         # of hints
+label-text = '#000000'
+label-size = 12
+label-font = 'JetBrainsMono-Bold'

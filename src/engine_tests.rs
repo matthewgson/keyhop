@@ -1,0 +1,692 @@
+use super::*;
+use crate::config;
+use crate::keys::code;
+
+const MAIN: Rect = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+const LAPTOP: Rect = Rect::new(2560.0, 323.0, 1728.0, 1117.0);
+
+/// An engine with a clock, and shorthands for a person at the keyboard.
+struct Desk {
+    e: Engine,
+    t: f64,
+    others: u64,
+    acts: Vec<Act>,
+    /// Off: the display is asleep, or does not say when it shows something.
+    display: bool,
+}
+
+impl Desk {
+    fn new(settings: &str) -> Desk {
+        let (mut cfg, wrong) = config::parse(settings);
+        cfg.set(N::Speed, 300.0);
+        cfg.set(N::Smooth, 0.9);
+        assert!(wrong.is_empty(), "{wrong:?}");
+        let mut e = Engine::new(cfg, vec![LAPTOP, MAIN]);
+        e.pointer_is(pt(1000.0, 700.0));
+        Desk { e, t: 100.0, others: 0, acts: vec![], display: true }
+    }
+    /// Let time pass the way the app does: tick whenever the engine asks for it, and with a 60 Hz display.
+    fn wait(&mut self, secs: f64) -> &mut Desk {
+        let end = self.t + secs;
+        let shown = |t: f64| (t * 60.0 + 1e-6).floor() / 60.0 + 1.0 / 60.0;
+        loop {
+            let frame = (self.e.moving() && self.display).then_some(shown(self.t));
+            let Some(n) = [self.e.next(self.t), frame].into_iter().flatten().min_by(f64::total_cmp).filter(|n| *n <= end) else { break };
+            self.t = n.max(self.t + 1e-7);
+            if frame == Some(n) { self.e.frame(self.t, self.t + 1.0 / 60.0) } else { self.e.tick(self.t) }
+            self.acts.extend(self.e.take());
+        }
+        self.t = end;
+        self
+    }
+    fn modifier(&mut self, name: &str, down: bool) -> &mut Desk {
+        let m = Mods::named(name);
+        let all = if down { self.e.mods.with(m) } else { self.e.mods.without(m) };
+        self.e.modifier(self.t, m, down, all, self.others);
+        self.acts.extend(self.e.take());
+        self.wait(0.03)
+    }
+    fn tap(&mut self, name: &str) -> &mut Desk {
+        self.modifier(name, true).modifier(name, false)
+    }
+    /// Returns whether the key was kept from the app.
+    fn down(&mut self, k: &str) -> bool {
+        let took = self.e.key(self.t, code(k).unwrap(), true, false);
+        self.acts.extend(self.e.take());
+        self.wait(0.03);
+        took
+    }
+    fn up(&mut self, k: &str) -> bool {
+        let took = self.e.key(self.t, code(k).unwrap(), false, false);
+        self.acts.extend(self.e.take());
+        self.wait(0.03);
+        took
+    }
+    fn press(&mut self, keys: &str) -> &mut Desk {
+        for k in keys.split(' ') {
+            let (d, u) = (self.down(k), self.up(k));
+            assert_eq!(d, u, "a press and its release go the same way ({k})");
+        }
+        self
+    }
+    /// What happened to the mouse, without the plain movements in between.
+    fn did(&mut self) -> String {
+        self.wait(0.2);
+        let at = |p: &Point| format!("{:.0},{:.0}", p.x, p.y);
+        let mut s: Vec<String> = vec![];
+        for a in std::mem::take(&mut self.acts) {
+            match a {
+                Act::Press { at: p, button, clicks, flags } => s.push(format!("{button:?}{clicks}{} {}", if flags == 0 { String::new() } else { format!("+{flags:x}") }, at(&p))),
+                Act::Release { at: p, .. } => s.push(format!("up {}", at(&p))),
+                Act::Key { code, flags } => s.push(format!("key {code}{}", if flags == 0 { String::new() } else { format!("+{flags:x}") })),
+                _ => {}
+            }
+        }
+        s.join(" | ")
+    }
+    fn path(&self) -> Option<Vec<usize>> {
+        self.e.view().grid.map(|g| g.path)
+    }
+    fn free(&self) -> bool {
+        self.e.view().free
+    }
+}
+
+#[test]
+fn tap_type_click() {
+    let mut d = Desk::new("");
+    assert!(!d.e.wants_keys(), "asleep, Keyhop does not listen to keys");
+    d.tap("left-cmd");
+    assert_eq!(d.path(), Some(vec![]));
+    // A: first column. A: 11th row. Q: first small cell, 25.6 x 16 points.
+    d.press("a a");
+    assert_eq!(d.path(), Some(vec![0, 10]));
+    assert_eq!(d.e.view().grid.unwrap().aim, Some(pt(128.0, 504.0)));
+    d.press("q");
+    assert_eq!(d.did(), "Left1 13,488 | up 13,488");
+    assert_eq!(d.path(), None);
+    d.wait(1.0);
+    assert!(!d.e.wants_keys(), "asleep again");
+}
+
+#[test]
+fn only_a_real_tap_counts() {
+    let mut d = Desk::new("");
+    // Cmd-V: another key was pressed meanwhile.
+    d.modifier("left-cmd", true);
+    d.others += 1;
+    d.modifier("left-cmd", false);
+    assert_eq!(d.path(), None);
+    // Held too long.
+    d.modifier("left-cmd", true).wait(0.4).modifier("left-cmd", false);
+    assert_eq!(d.path(), None);
+    // With Shift, in both orders.
+    d.modifier("left-shift", true).tap("left-cmd").modifier("left-shift", false);
+    d.modifier("left-cmd", true).tap("left-shift").modifier("left-cmd", false);
+    assert_eq!(d.path(), None);
+    // Seen in a password field by looking at the keys.
+    d.modifier("left-cmd", true);
+    d.e.not_a_tap();
+    d.modifier("left-cmd", false);
+    assert_eq!(d.path(), None);
+    // The other Cmd key means nothing.
+    d.tap("right-cmd");
+    assert_eq!(d.path(), None);
+}
+
+#[test]
+fn the_last_key_clicks_at_once_and_only_once() {
+    let mut d = Desk::new("");
+    d.tap("left-cmd").press("a a").down("q");
+    assert_eq!(d.did(), "Left1 13,488 | up 13,488", "while the key is still down");
+    // Its repeats and its release are not for the app, the next press is.
+    assert!(d.e.key(d.t, code("q").unwrap(), true, true) && d.up("q"));
+    assert!(!d.down("q") && !d.up("q"));
+    assert_eq!(d.did(), "");
+}
+
+#[test]
+fn right_option_makes_it_a_right_click() {
+    let mut d = Desk::new("");
+    d.tap("left-cmd").press("a a").modifier("right-opt", true).press("q").modifier("right-opt", false);
+    assert_eq!(d.did(), "Right1 13,488 | up 13,488");
+    assert!(!d.free(), "that was no tap");
+    // Shift goes along with the click.
+    d.wait(1.0).tap("left-cmd").press("a a").modifier("left-shift", true).press("q").modifier("left-shift", false);
+    assert_eq!(d.did(), "Left1+20002 13,488 | up 13,488");
+}
+
+#[test]
+fn space_clicks_the_middle_of_what_is_typed() {
+    let mut d = Desk::new("");
+    d.tap("left-cmd").press("a a").down("space");
+    assert_eq!((d.did().as_str(), d.path()), ("Left1 128,504 | up 128,504", None), "while the key is still down");
+    // Its repeats and its release are not for the app, the next press is.
+    assert!(d.e.key(d.t, code("space").unwrap(), true, true) && d.up("space"));
+    assert!(!d.down("space") && !d.up("space"));
+    // After one key it is the middle of the column.
+    d.wait(1.0).tap("left-cmd").press("; space");
+    assert_eq!((d.did().as_str(), d.path()), ("Left1 2432,720 | up 2432,720", None));
+    d.wait(1.0).tap("left-cmd").press("a a").modifier("right-opt", true).press("space").modifier("right-opt", false);
+    assert_eq!((d.did().as_str(), d.path(), d.free()), ("Right1 128,504 | up 128,504", None, false));
+    // In free mode too, where Space is the button: one click, and nothing stays held.
+    d.wait(1.0).tap("right-opt").tap("left-cmd").press("a a space");
+    assert_eq!((d.did().as_str(), d.path(), d.free()), ("Left1 128,504 | up 128,504", None, true));
+    d.wait(1.0);
+    run(&mut d, &["l"], 0.2);
+    assert!(!d.acts.iter().any(|a| matches!(a, Act::Drag { .. })));
+}
+
+#[test]
+fn escape_after_two_keys_only_moves() {
+    let mut d = Desk::new(config::CHANGED);
+    d.tap("left-cmd").press("a a esc");
+    assert_eq!((d.did().as_str(), d.path(), d.e.pointer()), ("", None, pt(128.0, 504.0)));
+    // So does Caps Lock. Earlier, or with left Cmd, the pointer stays.
+    d.tap("left-cmd").press("; a").tap("left-ctrl");
+    assert_eq!((d.did().as_str(), d.path(), d.e.pointer()), ("", None, pt(2432.0, 504.0)));
+    d.tap("left-cmd").press("a esc").tap("left-cmd").press("esc").tap("left-cmd").press("a a").tap("left-cmd");
+    assert_eq!((d.did().as_str(), d.path(), d.e.pointer()), ("", None, pt(2432.0, 504.0)));
+}
+
+#[test]
+fn other_grid_keys() {
+    let mut d = Desk::new("");
+    d.tap("left-cmd").press("a q");
+    assert_eq!(d.path(), Some(vec![0, 0]));
+    d.press("backspace");
+    assert_eq!(d.path(), Some(vec![0]));
+    d.press("backspace backspace");
+    assert_eq!(d.path(), Some(vec![]));
+    assert_eq!(d.e.view().grid.unwrap().screen, 0);
+    d.tap("right-shift");
+    assert_eq!(d.e.view().grid.unwrap().screen, 1);
+    d.tap("right-shift").tap("left-shift");
+    assert_eq!(d.e.view().grid.unwrap().screen, 1);
+    d.press("a a q");
+    assert_eq!(d.did(), "Left1 2569,702 | up 2569,702");
+
+    // Keys without a meaning stay here, function keys and shortcuts do not.
+    d.wait(1.0).tap("left-cmd");
+    assert!(d.down("space") && d.up("space") && d.down("1") && d.up("1"));
+    assert!(!d.down("f5"));
+    assert_eq!((d.did().as_str(), d.path()), ("", Some(vec![])));
+    for (held, key) in [("left-cmd", "tab"), ("left-cmd", "a"), ("left-opt", "h"), ("left-ctrl", "c")] {
+        d.e.stop();
+        d.tap("left-cmd").modifier(held, true);
+        assert!(!d.down(key) && d.path().is_none(), "{held} {key} is for the app");
+        d.modifier(held, false);
+    }
+    d.e.stop();
+    d.tap("left-cmd").tap("left-cmd");
+    assert_eq!(d.path(), None);
+}
+
+/// How far the pointer moved.
+fn run(d: &mut Desk, keys: &[&str], secs: f64) -> Point {
+    let a = d.e.pointer();
+    keys.iter().for_each(|k| assert!(d.down(k)));
+    d.wait(secs - 0.03 * keys.len() as f64);
+    let b = d.e.pointer();
+    keys.iter().for_each(|k| assert!(d.up(k)));
+    d.wait(0.5);
+    pt(b.x - a.x, b.y - a.y)
+}
+
+#[test]
+fn free_mode_moves() {
+    let mut d = Desk::new("");
+    d.tap("right-opt");
+    assert!(d.free());
+    let p = run(&mut d, &["l"], 1.0);
+    assert!((p.x - 300.0).abs() < 8.0 && p.y == 0.0, "{p:?}");
+    let p = run(&mut d, &["h", "k"], 0.5);
+    assert!((p.x + 150.0).abs() < 8.0 && p.y < -130.0, "{p:?}");
+    let p = run(&mut d, &["s", "j"], 0.5);
+    assert!((p.y - 435.0).abs() < 30.0, "{p:?}");
+    let p = run(&mut d, &["a", "j"], 1.0);
+    assert!((p.y - 98.0).abs() < 5.0, "{p:?}");
+    // One quick press still moves a little, at once.
+    d.e.key(d.t, code("l").unwrap(), true, false);
+    assert!(matches!(d.e.take()[..], [Act::Move { .. }]));
+    d.up("l");
+    d.press("esc");
+    assert!(!d.free());
+    assert!(!d.down("l"));
+}
+
+#[test]
+fn free_mode_buttons_drag_and_double_click() {
+    let mut d = Desk::new("");
+    d.tap("right-opt").press("space space g");
+    assert_eq!(d.did(), "Left1 1000,700 | up 1000,700 | Left2 1000,700 | up 1000,700 | Right1 1000,700 | up 1000,700");
+    d.down("space");
+    let p = run(&mut d, &["l"], 0.5);
+    assert!(p.x > 100.0 && d.acts.iter().any(|a| matches!(a, Act::Drag { button: Button::Left, .. })));
+    assert!(!d.acts.iter().any(|a| matches!(a, Act::Release { .. } | Act::Move { .. })));
+    d.up("space");
+    assert!(d.did().contains("up"));
+    // Cmd-click, and shortcuts that go through.
+    d.wait(1.0).modifier("left-cmd", true).press("space");
+    assert!(d.did().starts_with("Left1+100008"));
+    assert!(!d.down("l"), "Cmd-L is for the browser");
+    d.modifier("left-cmd", false);
+    assert!(d.free() && !d.down("enter") && !d.down("t"));
+}
+
+#[test]
+fn free_mode_scrolls_smoothly() {
+    let mut d = Desk::new("");
+    d.tap("right-opt");
+    let mut total = |keys: &[&str]| {
+        run(&mut d, keys, 1.0);
+        std::mem::take(&mut d.acts).iter().fold((0, 0), |s, a| if let Act::Scroll { x, y, .. } = a { (s.0 + x, s.1 + y) } else { s })
+    };
+    let (x, y) = total(&["m"]);
+    assert!(x == 0 && (-840..-740).contains(&y), "{y}");
+    let (_, y) = total(&["d", ","]);
+    assert!((3300..3600).contains(&y), "{y}");
+    let (x, y) = total(&["."]);
+    assert!(y == 0 && x < -740, "{x}");
+}
+
+#[test]
+fn the_display_sets_the_pace_but_not_the_distance() {
+    let far = |display| {
+        let mut d = Desk::new("");
+        d.tap("right-opt").acts.clear();
+        d.display = display;
+        let p = run(&mut d, &["l"], 1.0);
+        let moves = d.acts.iter().filter(|a| matches!(a, Act::Move { .. })).count();
+        (p.x, moves)
+    };
+    let ((with, n), (without, m)) = (far(true), far(false));
+    assert!((58..=68).contains(&n) && (42..=52).contains(&m), "{n} and {m} steps");
+    assert!((with - without).abs() < 13.0, "{with} and {without}");
+}
+
+#[test]
+fn free_mode_ends_when_idle() {
+    let mut d = Desk::new("");
+    d.tap("right-opt").wait(15.0);
+    run(&mut d, &["l"], 0.2);
+    d.wait(19.0);
+    assert!(d.free());
+    d.down("l");
+    d.wait(30.0);
+    assert!(d.free(), "held is not idle");
+    d.up("l");
+    d.wait(21.0);
+    assert!(!d.free());
+    d.wait(5.0);
+    assert!(!d.e.wants_keys() && d.e.next(d.t).is_none(), "nothing left to do");
+    let mut d = Desk::new("[free]\noff-after = 0");
+    d.tap("right-opt").wait(500.0);
+    assert!(d.free());
+}
+
+#[test]
+fn free_mode_survives_the_grid() {
+    let mut d = Desk::new("");
+    d.tap("right-opt").tap("left-cmd").press("a a q");
+    assert_eq!(d.did(), "Left1 13,488 | up 13,488");
+    assert!(d.free() && d.path().is_none());
+    d.wait(0.5);
+    run(&mut d, &["l"], 0.2);
+    assert!(d.e.pointer().x > 50.0);
+    d.tap("left-cmd").tap("right-opt");
+    assert!(!d.free() && d.path().is_none());
+}
+
+/// Clicking into a password field turns the guard on while the key is still down. Its release never
+/// arrives, and nothing may stay stuck.
+#[test]
+fn a_password_field_does_not_leave_anything_stuck() {
+    let mut d = Desk::new("");
+    d.tap("right-opt");
+    d.down("space");
+    assert!(d.e.next(d.t).unwrap() < d.t + 0.01, "watches closely");
+    d.e.guarded(true);
+    assert_eq!(d.did(), "Left1 1000,700 | up 1000,700");
+    // The next press comes to the panel and works as ever.
+    d.wait(1.0).down("space");
+    assert_eq!(d.did(), "Left1 1000,700");
+    assert!(d.up("space"));
+    assert_eq!(d.did(), "up 1000,700");
+
+    // The panel keeps the keyboard when the guard ends, so movement goes on.
+    d.down("l");
+    d.e.guarded(false);
+    let x = d.e.pointer().x;
+    d.wait(1.0);
+    assert!(d.e.pointer().x > x + 200.0);
+    d.up("l");
+    d.wait(1.0);
+    // When it begins, movement stops.
+    d.down("l");
+    d.e.guarded(true);
+    let x = d.e.pointer().x;
+    d.wait(1.0);
+    assert_eq!(d.e.pointer().x, x);
+    d.up("l");
+    // The last key of the grid is still down after its click, and the panel hears of its repeats.
+    d.wait(1.0).tap("right-opt").tap("left-cmd").press("a a").down("q");
+    assert!(!d.e.active() && !d.e.holding());
+    d.e.check_held(d.t, |_| true);
+    assert!(d.e.holding());
+    d.e.check_held(d.t, |_| false);
+    assert!(!d.e.holding() && !d.e.wants_keys());
+}
+
+#[test]
+fn a_changed_key_whose_release_is_lost_is_forgotten() {
+    let (h, left) = (code("h").unwrap(), code("left").unwrap());
+    let mut d = Desk::new(&(config::CHANGED.to_string() + "[free.keys]\nleft = 'left'"));
+    d.tap("right-opt");
+    d.e.guarded(true);
+    let press = |d: &mut Desk| {
+        d.modifier("fn", true);
+        assert_eq!(d.e.swap(d.t, h, true, false), Some(left));
+        d.e.key(d.t, left, true, false);
+        d.modifier("fn", false);
+    };
+    // macOS knows it as H.
+    press(&mut d);
+    d.e.check_held(d.t, |c| c == h);
+    d.e.stop();
+    assert!(!d.e.wants_keys());
+    d.tap("right-opt");
+    press(&mut d);
+    d.e.check_held(d.t, |c| c == h);
+    d.e.check_held(d.t, |_| false);
+    d.tap("right-opt");
+    assert!(!d.e.holding() && !d.e.wants_keys());
+    // And if nothing is ever heard of it, time does it.
+    d.tap("right-opt");
+    press(&mut d);
+    d.tap("right-opt").wait(4.0);
+    assert!(!d.e.wants_keys());
+}
+
+#[test]
+fn a_prompt_does_not_make_the_pointer_run_away() {
+    let mut d = Desk::new("");
+    let l = code("l").unwrap();
+    d.tap("right-opt").down("l");
+    d.wait(0.5);
+    // A password prompt comes up. The pointer stops, and nothing goes on without a word from macOS.
+    d.e.guarded(true);
+    d.wait(0.1);
+    let x = d.e.pointer().x;
+    d.e.key(d.t, l, true, true);
+    d.wait(1.0);
+    assert_eq!(d.e.pointer().x, x);
+    // The key is still down: it repeats, macOS says so, and the pointer goes on.
+    d.e.check_held(d.t, |c| c == l);
+    d.e.key(d.t, l, true, true);
+    d.wait(0.5);
+    let y = d.e.pointer().x;
+    assert!(y > x + 100.0);
+    // Its release may get lost, but macOS knows.
+    d.e.check_held(d.t, |_| false);
+    d.wait(0.3);
+    let z = d.e.pointer().x;
+    d.wait(3.0);
+    assert!(d.e.pointer().x == z && z < y + 20.0 && d.free());
+}
+
+#[test]
+fn a_prompt_lets_go_of_the_button() {
+    let mut d = Desk::new("");
+    d.tap("right-opt").down("space");
+    d.e.guarded(true);
+    d.e.check_held(d.t, |_| true);
+    d.e.key(d.t, code("space").unwrap(), true, true);
+    assert_eq!(d.did(), "Left1 1000,700 | up 1000,700", "and does not press it again");
+}
+
+#[test]
+fn a_lost_release_is_found_by_asking() {
+    let mut d = Desk::new("");
+    d.tap("right-opt");
+    d.e.guarded(true);
+    d.down("l");
+    d.e.check_held(d.t, |_| true);
+    d.wait(0.1);
+    d.e.check_held(d.t, |_| false);
+    d.wait(0.3);
+    let x = d.e.pointer().x;
+    d.wait(1.0);
+    assert_eq!(d.e.pointer().x, x);
+    // macOS that never reports the key as down is not believed.
+    d.down("l");
+    d.e.check_held(d.t, |_| false);
+    d.wait(1.0);
+    assert!(d.e.pointer().x > x + 100.0);
+}
+
+#[test]
+fn stopping_lets_go() {
+    let mut d = Desk::new("");
+    d.tap("right-opt").down("space");
+    d.e.stop();
+    d.acts.extend(d.e.take());
+    assert_eq!(d.did(), "Left1 1000,700 | up 1000,700");
+    // In the middle of a click.
+    d.tap("left-cmd").press("a a");
+    d.e.key(d.t, code("q").unwrap(), true, false);
+    let press = d.e.next(d.t).unwrap();
+    d.e.tick(press);
+    d.e.stop();
+    d.acts.extend(d.e.take());
+    assert_eq!(d.did(), "Left1 13,488 | up 13,488");
+    assert!(!d.e.wants_keys() && d.e.next(d.t).is_none());
+}
+
+#[test]
+fn free_mode_always_lets_you_out() {
+    for m in ["right-opt", "left-cmd", "left-ctrl", "left-shift"] {
+        let mut d = Desk::new("");
+        d.tap("right-opt").modifier(m, true);
+        assert!(d.down("esc") && !d.free(), "with {m} still down");
+    }
+}
+
+// --- Keys that become others ----------------------------------------------------------------
+
+#[test]
+fn caps_lock_alone_is_escape() {
+    let mut d = Desk::new(config::CHANGED);
+    d.tap("left-ctrl");
+    assert_eq!(d.did(), "key 53");
+    // Held for long, or with another key, it is Control.
+    d.modifier("left-ctrl", true).wait(1.2).modifier("left-ctrl", false);
+    d.modifier("left-ctrl", true);
+    d.e.not_a_tap();
+    d.modifier("left-ctrl", false);
+    d.modifier("left-ctrl", true);
+    d.others += 1;
+    d.modifier("left-ctrl", false);
+    assert_eq!(d.did(), "");
+    // Together with Cmd it is Cmd-Esc, unless Cmd came later.
+    d.modifier("left-cmd", true).tap("left-ctrl").modifier("left-cmd", false);
+    assert!(d.did().starts_with("key 53+10"));
+    d.modifier("left-ctrl", true).tap("left-shift").modifier("left-ctrl", false);
+    assert_eq!(d.did(), "");
+    // Karabiner does it already.
+    d.e.spare = true;
+    d.tap("left-ctrl");
+    assert_eq!(d.did(), "");
+}
+
+#[test]
+fn caps_lock_also_closes_what_is_open() {
+    let mut d = Desk::new(config::CHANGED);
+    d.tap("right-opt").tap("left-ctrl");
+    assert!(!d.free());
+    d.tap("left-cmd").press("a").tap("left-ctrl");
+    assert_eq!((d.path(), d.did().as_str()), (None, ""), "and the app hears nothing of it");
+}
+
+#[test]
+fn arrows_under_the_fingers() {
+    let mut d = Desk::new(config::CHANGED);
+    let swap = |d: &mut Desk, k: &str, down, repeat| d.e.swap(d.t, code(k).unwrap(), down, repeat);
+    assert_eq!(swap(&mut d, "h", true, false), None);
+    assert!(!d.e.wants_keys());
+    d.modifier("fn", true);
+    assert!(d.e.wants_keys());
+    assert_eq!(["h", "j", "k", "l", "a"].map(|k| swap(&mut d, k, true, false)), [Some(123), Some(125), Some(126), Some(124), None]);
+    assert_eq!(swap(&mut d, "h", true, true), Some(123));
+    // They stay arrows until they are let go of, even without Fn.
+    d.modifier("fn", false);
+    assert!(d.e.wants_keys());
+    assert_eq!(["h", "j", "k", "l"].map(|k| swap(&mut d, k, false, false)), [Some(123), Some(125), Some(126), Some(124)]);
+    assert!(!d.e.wants_keys());
+    // In a password field.
+    d.e.press_with_fn(d.t, 4);
+    d.acts.extend(d.e.take());
+    assert_eq!(d.did(), "key 123+a00000");
+}
+
+// --- Hints ----------------------------------------------------------------------------------
+
+impl Desk {
+    /// Answer the engine's question with `n` buttons in a row, 40 points apart, from 120,110 on.
+    fn answer(&mut self, n: usize) -> &mut Desk {
+        self.acts.extend(self.e.take());
+        let ask = self.acts.iter().rev().find_map(|a| if let Act::Look(i) = a { Some(*i) } else { None }).expect("a question");
+        let at = |i: usize| Rect::new(100.0 + 40.0 * i as f64, 100.0, 40.0, 20.0);
+        self.e.targets(ask, &(0..n).map(at).collect::<Vec<_>>());
+        self
+    }
+    fn hints(&mut self) -> &mut Desk {
+        self.e.toggle_hints(self.t);
+        self
+    }
+    fn hinting(&self) -> bool {
+        self.e.view().hints.is_some()
+    }
+    fn beeps(&mut self) -> usize {
+        self.acts.extend(self.e.take());
+        self.acts.iter().filter(|a| **a == Act::Beep).count()
+    }
+}
+
+#[test]
+fn a_double_tap_shows_hints() {
+    let looks = |d: &Desk| d.acts.iter().filter(|a| matches!(a, Act::Look(_))).count();
+    let mut d = Desk::new("");
+    // The first tap shows the grid at once. Hints begin when the key goes down again, not when it comes up.
+    d.tap("left-cmd");
+    assert!(d.path().is_some() && looks(&d) == 0);
+    d.modifier("left-cmd", true);
+    assert!(d.path().is_none() && looks(&d) == 1);
+    d.modifier("left-cmd", false).answer(3);
+    assert!(d.hinting() && d.path().is_none());
+    // A single tap shows the grid instead, and that one can be the first of two as well.
+    d.wait(1.0).tap("left-cmd");
+    assert!(!d.hinting() && d.path().is_some());
+    d.tap("left-cmd").answer(3).press("esc");
+    assert!(looks(&d) == 2 && !d.e.active());
+    // Two slow taps, two different keys, or one with something in between are no double tap.
+    d.wait(1.0).tap("left-cmd").wait(0.4).tap("left-cmd");
+    assert!(looks(&d) == 2 && !d.e.active());
+    d.wait(1.0).tap("left-cmd").press("a").tap("left-cmd");
+    assert!(looks(&d) == 2 && !d.e.active());
+    d.wait(1.0).tap("left-cmd");
+    d.others += 1;
+    d.tap("left-cmd").wait(1.0);
+    assert!(looks(&d) == 2 && !d.e.active());
+    // Cmd-C right after a tap is for the app.
+    d.tap("left-cmd").modifier("left-cmd", true).answer(3);
+    assert!(!d.down("c") && !d.e.active());
+}
+
+#[test]
+fn hints_click_what_is_typed() {
+    let mut d = Desk::new("");
+    d.hints();
+    assert!(d.down("a") && d.up("a") && !d.hinting(), "keys are kept from the app before the labels are there");
+    d.answer(3);
+    assert!(d.hinting());
+    // Q is no label. S is the second one.
+    d.press("q s");
+    assert_eq!(d.did(), "Left1 160,110 | up 160,110");
+    assert!(!d.hinting());
+    assert!(!d.down("s"), "the next one is typed text");
+    assert!(!d.e.wants_keys(), "asleep again");
+}
+
+#[test]
+fn longer_labels_narrow_down() {
+    let mut d = Desk::new("");
+    d.hints().answer(40);
+    let label = d.e.marks().iter().find(|m| m.label.len() == 2).unwrap().clone();
+    let name = |i: usize| d.e.cfg.hint_keys[i].0.to_lowercase().to_string();
+    let (a, b) = (name(label.label[0]), name(label.label[1]));
+    d.press(&a);
+    assert_eq!(d.e.view().hints.unwrap().1, label.label[..1]);
+    d.press("backspace");
+    assert_eq!(d.e.view().hints.unwrap().1, []);
+    d.press(&format!("{a} {b}"));
+    assert_eq!(d.did(), format!("Left1 {0:.0},110 | up {0:.0},110", label.at.x));
+}
+
+#[test]
+fn modifiers_change_the_click() {
+    for (held, did) in [("right-opt", "Right1 120,110 | up 120,110"), ("left-shift", "Left1+100008 120,110 | up 120,110")] {
+        let mut d = Desk::new("");
+        d.hints().answer(3).modifier(held, true).press("a");
+        assert_eq!(d.did(), did, "{held}");
+        assert!(!d.hinting() && d.e.pointer().far(pt(120.0, 110.0)) < 1.0);
+    }
+    // With any other it is a shortcut.
+    let mut d = Desk::new("");
+    d.hints().answer(3).modifier("left-cmd", true);
+    assert!(!d.down("a") && !d.hinting());
+}
+
+#[test]
+fn hints_end() {
+    let mut d = Desk::new("");
+    // Esc, the same key again, a shortcut, nothing found, no answer.
+    d.hints().answer(3).press("esc");
+    assert!(!d.hinting());
+    d.hints().answer(3).hints();
+    assert!(!d.e.active());
+    d.hints().answer(3).modifier("left-cmd", true);
+    assert!(!d.down("tab") && !d.e.active());
+    d.modifier("left-cmd", false).hints().answer(0);
+    assert!(!d.e.active() && d.beeps() == 1);
+    d.hints().wait(3.0);
+    assert!(!d.e.active() && d.beeps() == 2);
+    // An answer that comes too late does nothing.
+    d.answer(3);
+    assert!(!d.e.active());
+}
+
+#[test]
+fn hints_start_from_free_mode_and_grid() {
+    let mut d = Desk::new("[start]\nhints = 'cmd-shift-space'");
+    d.tap("right-opt").modifier("left-cmd", true).modifier("left-shift", true);
+    assert!(!d.down("space") && d.did().is_empty(), "it comes back as a hot key and does not click");
+    d.hints().modifier("left-shift", false).modifier("left-cmd", false).answer(3);
+    assert!(d.hinting() && d.path().is_none(), "letting go of Cmd is no tap");
+    d.press("a");
+    assert!(d.free() && !d.hinting());
+    d.tap("left-cmd").hints();
+    assert!(d.path().is_none() && d.e.active());
+}
+
+#[test]
+fn modifiers_of_the_shortcut_do_not_count() {
+    // Still holding Cmd and Shift while typing the label: a plain click.
+    let mut d = Desk::new("");
+    d.modifier("left-cmd", true).modifier("left-shift", true).hints().answer(3);
+    d.press("s");
+    assert_eq!(d.did(), "Left1 160,110 | up 160,110");
+    // Pressed anew, they do.
+    d.wait(1.0).hints().answer(3).modifier("left-shift", false).modifier("left-shift", true).press("s");
+    assert_eq!(d.did(), "Left1+100008 160,110 | up 160,110");
+}

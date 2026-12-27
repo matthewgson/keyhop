@@ -1,0 +1,147 @@
+# Keyhop
+
+**The mouse, on your keyboard, for macOS.** Type a place to click it, label every button and link, or steer the pointer with `H` `J` `K` `L`. It works everywhere, password fields and system prompts included, so your hands can stay on the keyboard all day. Written in Rust without a single dependency.
+
+![Clicking with the grid, also from inside a password field, then with hints, dragging and scrolling in free mode, and the grid over a system prompt](docs/demo.webp)
+
+## Passwords, too
+
+Signing in is where life without a mouse tends to end: while a password field has the keyboard, macOS keeps what you type from every other program, tools like this one included. With Keyhop it just goes on.
+
+- **Type your password, tap <kbd>⌘</kbd>, click *Sign in*.** No need to leave the field first. The grid, hints and free mode open right there, as fast as anywhere else.
+- **The two do not get in each other's way.** What you type for the grid goes to Keyhop and not into the password. When you are done, the field has the keyboard again, with your password as it was.
+- **Prompts are no wall.** The grid is above permission alerts and administrator prompts, where you can see it, and clicks their buttons.
+- **Your password stays yours.** With nothing open, Keyhop hears only modifier keys such as ⌘, and it never uses the network.
+
+[How that works, and its limits](#password-fields-and-prompts).
+
+## Install
+
+```sh
+brew install matthewgson/tap/keyhop
+brew services start keyhop          # now, and at every login
+```
+
+macOS asks for one permission, Accessibility: System Settings > Privacy & Security > Accessibility > Keyhop. Keyhop needs it to hear its keys and to move the pointer, and starts as soon as it has it.
+
+It never uses the network. To update: `brew upgrade keyhop && brew services restart keyhop`. To remove it: `brew services stop keyhop && brew uninstall keyhop`.
+
+This is a first release, tested only on macOS 26 with a US keyboard layout. It needs Apple silicon and should run on macOS 15 or later; please report what you find.
+
+## Three ways to click
+
+| Press | For |
+|---|---|
+| tap left <kbd>⌘</kbd> | **the grid**: any place on the screen, in three keys |
+| tap left <kbd>⌘</kbd> twice | **hints**: a label on everything that can be clicked in the front window |
+| tap right <kbd>⌥</kbd> | **free mode**: move, drag and scroll |
+
+A tap is the key alone, pressed and let go of. ⌘C and the like stay as they are.
+
+**The grid.** Type the column, the row and the small cell. The last key clicks. <kbd>Space</kbd> clicks in the middle of what you have typed so far, which is often enough for a button. With right <kbd>⌥</kbd> held, it is a right click. <kbd>Esc</kbd> after two keys moves the pointer there without a click. <kbd>⌫</kbd> takes a key back. With several displays, a tap on the left or right <kbd>⇧</kbd> goes to the next one.
+
+**Hints.** Type a label to click it. With <kbd>⇧</kbd> held, a link opens in a new tab. A beep means that there is nothing to click, or that the app did not answer. Open menus, the menu bar and the Dock have no hints; the grid reaches them.
+
+**Free mode.** An orange ring around the pointer shows that it is on.
+
+| Key | |
+|---|---|
+| <kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> | move |
+| <kbd>S</kbd> <kbd>D</kbd> <kbd>F</kbd> held | faster: the more of them, the faster |
+| <kbd>A</kbd> held | slower |
+| <kbd>Space</kbd> | click; twice for a double click, held to drag |
+| <kbd>G</kbd> | right click |
+| <kbd>M</kbd> <kbd>,</kbd> <kbd>N</kbd> <kbd>.</kbd> | scroll down, up, left, right |
+| <kbd>Esc</kbd> | leave. It also ends after 20 seconds without use |
+
+Shortcuts still reach the app meanwhile, and ⌘-click works.
+
+## Settings
+
+Every key above can be another one, and speeds, timing and looks have sliders. `keyhop settings` opens this window:
+
+<img src="docs/settings.png" width="620" alt="The settings window: sliders on the left, a text field for every key on the right">
+
+It writes to `~/.config/keyhop/keyhop.toml`, where you can also change colors, the font and the shape of the grid. That file needs only what differs from [the built-in settings](config/keyhop.toml), which explain themselves. For example, arrow keys instead of `H` `J` `K` `L`, and the grid on ⌃⌥G as well:
+
+```toml
+[start]
+grid = ['tap left-cmd', 'ctrl-opt-g']
+
+[free.keys]
+left = 'left'
+down = 'down'
+up = 'up'
+right = 'right'
+```
+
+A saved change counts the next time you open something. `keyhop check-config` finds mistakes.
+
+## Keys that become others
+
+Keyhop can also change keys, if you want it to. By default it changes none.
+
+```toml
+[keys]
+change = { caps-lock = 'left-ctrl', left-ctrl = 'fn' }        # Caps Lock is Control when held...
+alone = { left-ctrl = 'esc' }                                 # ...and Esc when tapped
+with-fn = { h = 'left', j = 'down', k = 'up', l = 'right' }   # arrows, with the old left Control held
+without-keyhop = { caps-lock = 'esc' }                        # while Keyhop is not running
+off = ['cmd-m', 'cmd-h']                                      # shortcuts that do nothing
+```
+
+Run `keyhop keys on` once, so that what System Settings says about the same keys under "Modifier Keys" is not in the way. `keyhop keys off` makes every key itself again and brings that back.
+
+macOS itself does the changing, before any app sees the key, so it costs nothing while you type and works in password fields. There is no driver, and nothing runs as root. In turn it covers only what you see above. For more, there is [Karabiner-Elements](https://karabiner-elements.pqrs.org).
+
+## Password fields and prompts
+
+In a password field, macOS gives the keys only to the app that has the keyboard. So while the grid, hints or free mode are on, Keyhop takes the keyboard itself, with an invisible panel. The app stays in front, and its field has the keyboard again as soon as you are done.
+
+- While something is on, what you type goes to Keyhop, not into the password. To type the password, leave free mode first.
+- After a click, the field has the keyboard for 10 to 20 milliseconds, because the click needs it. A key pressed in just that moment gets into the field.
+- Keyhop never sees your password: with nothing on, it hears only modifier keys such as ⌘.
+- If a prompt appears while the pointer is moving, the pointer stops when you let go of the key. It never drifts off.
+- The login window and the lock screen are out of reach for every app.
+
+To be above permission alerts, Keyhop uses a few private functions of macOS, all in [`above.rs`](src/above.rs). Should they go away one day, the grid is below those alerts and everything else works as before.
+
+## Speed
+
+Measured on an M2 Max with a 2560 × 1440 display at 60 Hz:
+
+| | |
+|---|---:|
+| From the tap to the grid on the screen | 33 ms, two pictures of the display |
+| From the last key to the click | 10 ms |
+| From the double tap to the hints | 47 ms |
+| Memory | 33 MB, most of it the grid, ready to show |
+| Processor, in the first 37 minutes | 1.3 seconds in all |
+
+`keyhop targets` measures how fast an app answers with its buttons and links.
+
+## From source
+
+```sh
+brew install --HEAD matthewgson/tap/keyhop   # the newest state, built on your Mac
+scripts/bundle.sh                            # or only build target/Keyhop.app
+cargo test
+scripts/sandbox.sh check                     # the real app on the real macOS, without clicking anything
+scripts/demo.sh                              # make the film above
+```
+
+If you allow Keyhop again after every build, sign it with a certificate of your own; `scripts/bundle.sh` explains how.
+
+The film shows Keyhop's own engine and drawing code on a made-up desktop.
+
+## Similar projects
+
+- [Neru](https://github.com/y3owk1n/neru): hints, grids and vim keys. Open source.
+- [Scoot](https://github.com/mjrusso/scoot): elements, grid and free movement. Open source.
+- [warpd](https://github.com/rvaiya/warpd): a modal virtual pointer. Open source.
+- [Vimium](https://github.com/philc/vimium): hints inside the browser. Open source.
+- [Homerow](https://www.homerow.app) and [Mouseless](https://mouseless.click): commercial apps.
+
+Keyhop is an independent project, not affiliated with any of them.
+
+MIT license

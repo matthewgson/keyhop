@@ -1,0 +1,782 @@
+//! The main loop: keys come in, the engine decides, and the mouse, the overlay and the taps follow.
+//!
+//! Asleep, Keyhop hears modifier keys only and never sees what is typed. While the grid, hints or free
+//! mode are on, a tap in front of all apps hears every key and can take it away before anyone sees it.
+//! macOS hides keys from taps while a password field guards the keyboard; see `focus.rs` for that.
+
+use crate::config::{self, Config, KEYS, N, NUMS};
+use crate::engine::{Act, Button, Engine};
+use crate::ffi::{self, Frames, Id, Mouse, NIL, Source, Tap, Timer, msg, name};
+use crate::focus::Focus;
+use crate::geom::{Point, Rect, pt};
+use crate::hotkeys::{Combo, HotKeys};
+use crate::ipc::{self, Reply};
+use crate::keys::{Mods, Trigger, carbon, is_function_key, own_flags};
+use crate::overlay::Overlay;
+use crate::remap;
+use crate::settings::Panel;
+use crate::targets;
+use std::cell::RefCell;
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, SystemTime};
+
+/// From other threads to the main one.
+pub enum Event {
+    Cli { args: Vec<String>, reply: mpsc::Sender<Reply> },
+    Stop,
+    /// What can be clicked, for the `Act::Look` of this number.
+    Targets(u32, Vec<Rect>),
+}
+
+static INBOX: Mutex<Vec<Event>> = Mutex::new(vec![]);
+static WAKE: OnceLock<Source> = OnceLock::new();
+
+pub fn post(e: Event) {
+    INBOX.lock().expect("not poisoned").push(e);
+    if let Some(s) = WAKE.get() {
+        s.poke();
+    }
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run something with the app. `None` before it has started, or from inside another call.
+fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    ffi::pooled(|| APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f)))
+}
+
+/// Between a click and taking the keyboard again. Keys pressed meanwhile end up in the password. Clicks arrive
+/// even without any: the app hears of the click first and of the lost keyboard second.
+const GAP: f64 = 0.004;
+
+struct App {
+    engine: Engine,
+    overlay: Overlay,
+    mouse: Mouse,
+    hot: HotKeys,
+    held: Vec<Combo>,
+    taps: Option<(Tap, Tap)>,
+    /// Whether the key tap is on.
+    listening: bool,
+    timer: Timer,
+    frames: Frames,
+    focus: Focus,
+    /// Not before this time: whatever was clicked needs the keyboard for a moment.
+    focus_at: f64,
+    /// Until then, look often whether the password field is guarded again.
+    alert_until: f64,
+    guarded: bool,
+    /// The lock screen is on.
+    locked: bool,
+    /// Keys that were down already when a possible tap of a modifier began.
+    down_before: u128,
+    /// Where the last mouse event put the pointer.
+    last: Point,
+    /// Keeps macOS from slowing Keyhop's timers while something is on.
+    busy: Option<ffi::Cf>,
+    /// When the settings file last changed.
+    stamp: Option<SystemTime>,
+    panel: Option<Panel>,
+    unsaved: Vec<(N, f64)>,
+    save_at: Option<f64>,
+    redraw_at: Option<f64>,
+    /// When to look at the keyboards again, as some have come or gone.
+    remap_at: Vec<f64>,
+    /// For tests: say what would happen instead of doing it.
+    dry: bool,
+    /// Also in tests, if `KEYHOP_DRY` is 'show'.
+    show: bool,
+}
+
+pub fn run() -> Result<(), String> {
+    let app = ffi::app();
+    // "Prohibited" apps cannot be activated, so starting Keyhop never takes the keyboard.
+    msg!(bool; app, c"setActivationPolicy:", i64 = 2);
+    if !ffi::trusted(true) {
+        eprintln!("keyhop: waiting for permission: System Settings > Privacy & Security > Accessibility > Keyhop");
+        while !ffi::trusted(false) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    // Only now: until here nobody could answer a command, and a signal should simply end it.
+    stop_on_signals();
+    ipc::serve()?;
+    let _ = WAKE.set(Source::new(drain));
+    watch_displays();
+    watch_lock();
+    watch_sleep();
+    remap::watch(keyboards_changed);
+    let a = ffi::pooled(App::start)?;
+    APP.with(|slot| *slot.borrow_mut() = Some(a));
+    with(App::settle);
+    drain(NIL);
+    msg!((); app, c"run");
+    Ok(())
+}
+
+/// End in good order when macOS or a shell says so. Not with `sigwait`: macOS's own threads, which are there
+/// before, would get the signal too, and then it simply kills.
+fn stop_on_signals() {
+    #[repr(C)]
+    struct Kevent {
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        data: isize,
+        udata: usize,
+    }
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn kqueue() -> i32;
+        fn kevent(q: i32, change: *const Kevent, n: i32, event: *mut Kevent, room: i32, timeout: *const u8) -> i32;
+    }
+    const IGNORE: usize = 1;
+    let on = |sig: i32| Kevent { ident: sig as usize, filter: -6, flags: 1, fflags: 0, data: 0, udata: 0 };
+    let both = [on(2), on(15)];
+    let q = unsafe { kqueue() };
+    unsafe {
+        kevent(q, both.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null());
+        for sig in [2, 15] {
+            signal(sig, IGNORE);
+        }
+    }
+    let wait = move || {
+        let mut e = on(0);
+        while unsafe { kevent(q, std::ptr::null(), 0, &mut e, 1, std::ptr::null()) } != 1 {}
+        post(Event::Stop);
+    };
+    std::thread::Builder::new().name("signals".into()).stack_size(64 << 10).spawn(wait).expect("a thread");
+}
+
+fn watch_displays() {
+    extern "C" fn changed(_: Id, _: Id) {
+        with(|a| {
+            // Several come in a row, and the first one before the displays have settled.
+            a.redraw_at = Some(ffi::now() + 0.4);
+            a.settle();
+        });
+    }
+    let own = msg!(Id; ffi::class(c"NSNotificationCenter"), c"defaultCenter");
+    observe(own, "NSApplicationDidChangeScreenParametersNotification", changed);
+}
+
+fn observe(center: Id, what: &str, f: extern "C" fn(Id, Id)) {
+    msg!(Id; center, c"addObserverForName:object:queue:usingBlock:", Id = ffi::cfstr(what).id(), Id = NIL, Id = NIL, Id = ffi::block(f as *const _));
+}
+
+fn watch_sleep() {
+    extern "C" fn awake(_: Id, _: Id) {
+        with(|a| {
+            a.engine.rest_free();
+            a.remap_soon();
+            a.settle();
+        });
+    }
+    let shared = msg!(Id; ffi::class(c"NSWorkspace"), c"sharedWorkspace");
+    observe(msg!(Id; shared, c"notificationCenter"), "NSWorkspaceDidWakeNotification", awake);
+}
+
+/// The grid can be above the lock screen, where it has no business.
+fn watch_lock() {
+    extern "C" fn locked(_: Id, _: Id) {
+        with(|a| a.lock(true));
+    }
+    extern "C" fn unlocked(_: Id, _: Id) {
+        with(|a| a.lock(false));
+    }
+    // The sandbox must not tell every other app that the screen is locked.
+    let who = if std::env::var_os("KEYHOP_DRY").is_some() { "keyhop.sandbox" } else { "com.apple" };
+    let all = msg!(Id; ffi::class(c"NSDistributedNotificationCenter"), c"defaultCenter");
+    observe(all, &format!("{who}.screenIsLocked"), locked);
+    observe(all, &format!("{who}.screenIsUnlocked"), unlocked);
+    // The same when somebody else logs in beside this user.
+    let shared = msg!(Id; ffi::class(c"NSWorkspace"), c"sharedWorkspace");
+    let own = msg!(Id; shared, c"notificationCenter");
+    observe(own, "NSWorkspaceSessionDidResignActiveNotification", locked);
+    observe(own, "NSWorkspaceSessionDidBecomeActiveNotification", unlocked);
+}
+
+extern "C" fn keyboards_changed(_: Id, list: u32) {
+    remap::drain(list);
+    with(|a| {
+        // One that went away will not say that its keys were let go of.
+        a.engine.rest_free();
+        a.remap_soon();
+        a.settle();
+    });
+}
+
+// --- What macOS calls -----------------------------------------------------------------------
+
+extern "C" fn drain(_: Id) {
+    let events = std::mem::take(&mut *INBOX.lock().expect("not poisoned"));
+    for e in events {
+        match e {
+            Event::Stop => stop(),
+            Event::Targets(ask, found) => drop(with(|a| {
+                a.look();
+                a.engine.targets(ask, &found);
+                a.settle();
+            })),
+            Event::Cli { args, reply } => {
+                let quit = args.first().is_some_and(|a| a == "quit");
+                let _ = reply.send(with(|a| a.command(&args)).unwrap_or_else(|| Err("Keyhop is busy".into())));
+                if quit {
+                    std::thread::sleep(Duration::from_millis(50)); // For the answer to get out.
+                    stop();
+                }
+            }
+        }
+    }
+}
+
+fn stop() {
+    with(|a| {
+        a.engine.stop();
+        a.settle();
+        a.focus.give_back();
+        a.save();
+        a.remap(false);
+    });
+    std::process::exit(0);
+}
+
+extern "C" fn fire(_: Id, _: Id) {
+    with(|a| a.tick(ffi::now()));
+}
+
+extern "C" fn frame(_: Id, _: Id, link: Id) {
+    let t = Frames::time(link);
+    with(|a| {
+        a.look();
+        a.engine.frame(ffi::now(), t);
+        a.settle();
+    });
+}
+
+/// macOS turns a tap off when it was slow to answer, or on its own account. Kinds this high say so.
+fn turned_off(kind: u32) -> bool {
+    kind > 100
+}
+
+extern "C" fn on_modifier(_: Id, kind: u32, e: Id, _: Id) -> Id {
+    with(|a| {
+        if turned_off(kind) {
+            eprintln!("keyhop: macOS turned the modifier tap off (kind {kind:x})");
+            a.engine.rest_free();
+            a.taps.iter().for_each(|t| t.0.enable(true));
+            return;
+        }
+        if a.locked {
+            return;
+        }
+        let (code, flags, _) = ffi::key_of(e);
+        let Some(key) = Mods::of_key(code) else { return };
+        let all = Mods::of_flags(flags);
+        if all.has(key) && !a.engine.active() {
+            a.refresh();
+        }
+        a.look();
+        let others = ffi::happenings();
+        if a.dry {
+            eprintln!("modifier {code} {} others {others}", if all.has(key) { "down" } else { "up" });
+        }
+        a.engine.modifier(ffi::now(), key, all.has(key), all, others);
+        if a.guarded && a.engine.listening_for_tap() {
+            a.down_before = keys_down();
+        }
+        a.settle();
+    });
+    e
+}
+
+/// What becomes of a key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    Pass,
+    Keep,
+    /// The app gets this key instead.
+    Become(u16),
+}
+
+extern "C" fn on_key(_: Id, kind: u32, e: Id, _: Id) -> Id {
+    let (code, flags, repeat) = ffi::key_of(e);
+    let down = kind == ffi::KEY_DOWN;
+    let fate = with(|a| {
+        if turned_off(kind) {
+            // Also sent when Keyhop itself turns the tap off. Answering that would go on forever.
+            if a.listening {
+                a.engine.rest_free();
+                a.taps.iter().for_each(|t| t.1.enable(true));
+            }
+            return Fate::Pass;
+        }
+        if a.dry && !is_function_key(code) {
+            return Fate::Pass; // Somebody may be typing while the sandbox runs.
+        }
+        a.key(code, down, repeat)
+    });
+    if fate.is_none() {
+        eprintln!("keyhop: a key came while busy and was passed on");
+    }
+    match fate.unwrap_or(Fate::Pass) {
+        Fate::Pass => e,
+        Fate::Keep => NIL,
+        // A new event, because the old one also knows the letter that it would have typed.
+        Fate::Become(to) => ffi::key_event(to, down, repeat, flags | own_flags(to)),
+    }
+}
+
+/// A key came to one of Keyhop's windows. Those of the panel are all for Keyhop, whatever they are.
+extern "C" fn on_own_key(_: Id, e: Id) -> Id {
+    let ours = with(|a| {
+        let ours = a.focus.owns(e);
+        if ours {
+            let down = msg!(u64; e, c"type") == u64::from(ffi::KEY_DOWN);
+            a.key(msg!(u16; e, c"keyCode"), down, msg!(bool; e, c"isARepeat"));
+        }
+        ours
+    });
+    if ours == Some(true) { NIL } else { e }
+}
+
+/// A hot key went down or up: a key from `[start]`, one that does nothing, or one with Fn in a password field.
+pub fn hot_key(c: Combo, down: bool) {
+    with(|a| {
+        a.look();
+        let (now, t) = (ffi::now(), Trigger::Key { code: c.0, mods: c.1 });
+        if down && a.starts().any(|s| *s == t) {
+            a.refresh();
+            a.engine.start(now, t);
+        } else if down && c.1 == carbon::FN {
+            a.engine.press_with_fn(now, c.0);
+        }
+        a.settle();
+    });
+}
+
+/// A control in the settings window was moved. Returns the value as it was taken over.
+pub fn set(i: usize, v: f64) -> Option<f64> {
+    with(|a| {
+        let d = &NUMS[i];
+        let v = (v / d.step).round() * d.step;
+        a.change(d.n, v);
+        a.settle();
+        a.engine.cfg.n(d.n)
+    })
+}
+
+/// Keys were typed into the settings window.
+pub fn set_keys(i: usize, names: &str) -> Result<(), String> {
+    let done = with(|a| {
+        let (cfg, d) = (&a.engine.cfg, &KEYS[i]);
+        if names == cfg.names(d).join(" ") {
+            return Ok(String::new());
+        }
+        let (changes, note) = config::keys_to(cfg, d, names);
+        a.save();
+        config::save(&changes).map_err(|e| format!("{}: {}", d.label, e.rsplit(": ").next().unwrap_or_default()))?;
+        a.reload();
+        a.settle();
+        Ok(note)
+    });
+    let done = done.unwrap_or(Ok(String::new()));
+    with(|a| {
+        let Some(p) = &a.panel else { return };
+        if done.is_ok() {
+            p.show_values(&a.engine.cfg);
+        }
+        p.note(done.as_ref().map(String::as_str).map_err(String::as_str));
+    });
+    done.map(|_| ())
+}
+
+/// Every setting of the window as it is by default. The file as it was stays beside the new one.
+pub fn set_defaults() {
+    let c = config::parse("").0;
+    let file = config::path();
+    let _ = std::fs::copy(&file, file.with_extension("toml.old"));
+    let differ = |d: &config::Keys| with(|a| a.engine.cfg.names(d)) != Some(c.names(d));
+    let keys: Vec<_> = KEYS.iter().filter(|d| differ(d)).flat_map(|d| config::keys_to(&c, d, &c.names(d).join(" ")).0).collect();
+    if !keys.is_empty() {
+        with(|a| {
+            a.save();
+            config::save(&keys).unwrap_or_else(|e| eprintln!("keyhop: the settings were not saved: {e}"));
+            a.reload();
+        });
+    }
+    for (i, d) in NUMS.iter().enumerate() {
+        if with(|a| a.engine.cfg.n(d.n)) != Some(c.n(d.n)) {
+            set(i, c.n(d.n));
+        }
+    }
+    with(|a| a.panel.iter().for_each(|p| p.show_values(&c)));
+}
+
+pub fn open_file() {
+    with(App::save);
+    if !config::path().exists() {
+        let _ = config::save(&[]);
+    }
+    let _ = std::process::Command::new("/usr/bin/open").arg("-t").arg(config::path()).spawn();
+}
+
+/// Which keys are down, modifiers left out.
+fn keys_down() -> u128 {
+    (0..128u16).filter(|c| !(54..=63).contains(c) && ffi::key_is_down(*c)).fold(0, |m, c| m | 1 << c)
+}
+
+/// The displays as the engine orders them, each with its pixels per point.
+fn screens() -> Vec<(Rect, f64)> {
+    let mut s = ffi::screens();
+    s.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
+    s
+}
+
+fn changed_at() -> Option<SystemTime> {
+    std::fs::metadata(config::path()).and_then(|m| m.modified()).ok()
+}
+
+fn load() -> Config {
+    let (c, wrong) = config::load();
+    wrong.iter().for_each(|w| eprintln!("keyhop: {w}"));
+    c
+}
+
+impl App {
+    fn start() -> Result<App, String> {
+        let stamp = changed_at();
+        let (cfg, s) = (load(), screens());
+        let modifiers = Tap::new(&[ffi::FLAGS_CHANGED], true, on_modifier);
+        let keys = Tap::new(&[ffi::KEY_DOWN, ffi::KEY_UP], false, on_key);
+        let taps = modifiers.zip(keys).ok_or("macOS does not let Keyhop hear keys. Turn Keyhop off and on again in System Settings > Privacy & Security > Accessibility")?;
+        taps.1.enable(false);
+        Ok(App {
+            overlay: Overlay::new(&cfg, &s),
+            engine: Engine::new(cfg, s.iter().map(|x| x.0).collect()),
+            mouse: Mouse::new(),
+            hot: HotKeys::new(),
+            held: vec![],
+            taps: Some(taps),
+            listening: false,
+            timer: Timer::new(fire),
+            frames: Frames::new(frame),
+            focus: Focus::new(on_own_key),
+            focus_at: 0.0,
+            alert_until: 0.0,
+            guarded: false,
+            locked: false,
+            down_before: 0,
+            last: ffi::pointer(),
+            busy: None,
+            stamp,
+            panel: None,
+            unsaved: vec![],
+            save_at: None,
+            redraw_at: None,
+            remap_at: vec![0.0],
+            dry: std::env::var_os("KEYHOP_DRY").is_some(),
+            show: std::env::var("KEYHOP_DRY").is_ok_and(|v| v == "show") || std::env::var_os("KEYHOP_DRY").is_none(),
+        })
+    }
+
+    /// Before the engine hears of anything: where the pointer is, and whether the keyboard is guarded.
+    fn look(&mut self) {
+        self.engine.pointer_is(ffi::pointer());
+        let g = ffi::guarded();
+        if g != self.guarded {
+            self.guarded = g;
+            if self.dry {
+                eprintln!("guarded {g}");
+            }
+        }
+        self.engine.guarded(g);
+    }
+
+    fn lock(&mut self, on: bool) {
+        self.locked = on;
+        self.engine.stop();
+        // There, Keyhop hears no keys, so it cannot make an Esc out of a short Control.
+        self.remap(!on);
+        self.remap_soon();
+        self.settle();
+    }
+
+    fn key(&mut self, code: u16, down: bool, repeat: bool) -> Fate {
+        self.look();
+        let now = ffi::now();
+        let swapped = self.engine.swap(now, code, down, repeat);
+        let kept = self.engine.key(now, swapped.unwrap_or(code), down, repeat);
+        if self.focus.has() {
+            // From here on, a release that gets lost will be noticed.
+            self.engine.check_held(now, ffi::key_is_down);
+        }
+        let fate = if kept { Fate::Keep } else { swapped.map_or(Fate::Pass, Fate::Become) };
+        if self.dry {
+            eprintln!("key {code} {} {fate:?}, modifiers {:x}", if down { "down" } else { "up" }, self.engine.modifiers().0);
+        }
+        self.settle();
+        fate
+    }
+
+    fn tick(&mut self, now: f64) {
+        self.look();
+        if self.guarded && self.engine.listening_for_tap() && keys_down() & !self.down_before != 0 {
+            self.engine.not_a_tap();
+        }
+        self.engine.check_held(now, ffi::key_is_down);
+        self.engine.tick(now);
+        if self.remap_at.iter().any(|t| *t <= now) {
+            self.remap_at.retain(|t| *t > now);
+            self.remap(!self.locked);
+        }
+        if self.redraw_at.is_some_and(|t| t <= now) {
+            self.redraw();
+        }
+        if self.save_at.is_some_and(|t| t <= now) {
+            self.save();
+        }
+        self.settle();
+    }
+
+    /// After the engine has heard of something: carry out what it wants.
+    fn settle(&mut self) {
+        for a in self.engine.take() {
+            self.act(a);
+        }
+        // Listen first and draw second: the next key may be only milliseconds away.
+        let (now, wanted) = (ffi::now(), self.engine.wants_keys());
+        if self.engine.clicking() {
+            self.make_way(now);
+        }
+        let mut has = self.focus.has();
+        // Not a moment longer than needed: somebody may want to type the password now.
+        if !wanted || has && !self.engine.holding() {
+            if has && self.dry {
+                eprintln!("gives it back");
+            }
+            self.focus.give_back();
+            has = false;
+        } else if !has && self.guarded && self.engine.holding() && now >= self.focus_at {
+            self.focus.take();
+            has = true;
+            if self.dry {
+                eprintln!("has the keyboard");
+            }
+        }
+        // Keys that the tap took would never get to the panel, nor count as down for macOS.
+        if self.listening != (wanted && !has) {
+            self.listening = !self.listening;
+            self.taps.iter().for_each(|t| t.1.enable(self.listening));
+        }
+        if self.show {
+            self.overlay.show(&self.engine.cfg, self.engine.view(), self.engine.marks(), self.engine.pointer());
+        }
+        self.claim();
+        let on = self.engine.active();
+        if on != self.busy.is_some() {
+            let p = msg!(Id; ffi::class(c"NSProcessInfo"), c"processInfo");
+            if let Some(b) = self.busy.take() {
+                msg!((); p, c"endActivity:", Id = b.id());
+            } else {
+                // Started by the user, timing matters, but the display may still go to sleep.
+                self.busy = ffi::Cf::keep(msg!(Id; p, c"beginActivityWithOptions:reason:", u64 = 0xff_00ef_ffff, Id = name!("Keyhop is on")));
+            }
+        }
+        self.frames.run(self.engine.moving());
+        let watch = (self.guarded && self.engine.listening_for_tap()).then_some(now + 0.008);
+        let focus = if has || !self.engine.holding() {
+            None
+        } else if self.guarded {
+            Some(self.focus_at)
+        } else {
+            (now < self.alert_until).then_some(self.focus_at.max(now + 0.002))
+        };
+        let remap = self.remap_at.iter().copied().min_by(f64::total_cmp);
+        let next = [self.engine.next(now), watch, focus, remap, self.save_at, self.redraw_at].into_iter().flatten().min_by(f64::total_cmp);
+        self.timer.fire_in(next.map(|t| t - now));
+    }
+
+    /// Hand back the keyboard for a click: a window without it takes the first one only as a request for it.
+    fn make_way(&mut self, now: f64) {
+        if self.focus.give_back() {
+            self.alert_until = now + 0.15;
+        }
+        self.focus_at = now + GAP;
+    }
+
+    /// Everything from `[start]`.
+    fn starts(&self) -> impl Iterator<Item = &Trigger> {
+        self.engine.cfg.start.iter().map(|s| &s.0)
+    }
+
+    /// Hold the hot keys from `[start]` and those that do nothing. In a password field also those with Fn,
+    /// unless the panel hears all keys anyway.
+    fn claim(&mut self) {
+        let combo = |t: &Trigger| if let Trigger::Key { code, mods } = t { Some((*code, *mods)) } else { None };
+        let mut want: Vec<Combo> = self.starts().chain(&self.engine.cfg.off).filter_map(combo).collect();
+        if self.guarded && self.engine.with_fn() && !self.engine.active() {
+            want.extend(self.engine.cfg.with_fn.iter().map(|k| (k.0, carbon::FN)));
+        }
+        if want != self.held {
+            self.hot.set(&want);
+            self.held = want;
+        }
+    }
+
+    fn act(&mut self, a: Act) {
+        if let Act::Press { .. } = a {
+            self.make_way(ffi::now());
+        }
+        if self.dry {
+            eprintln!("{a:?}");
+            if let Act::Look(ask) = a {
+                // Three places: two keys make labels of one and of two letters.
+                let at = |x| Rect::new(x, 100.0, 50.0, 20.0);
+                post(Event::Targets(ask, vec![at(100.0), at(200.0), at(300.0)]));
+            }
+            return;
+        }
+        let number = |b: Button| match b {
+            Button::Left => 0,
+            Button::Right => 1,
+            Button::Middle => 2,
+        };
+        // macOS has separate event types for the left, the right and any other button.
+        let kind = |b: Button, of: [u32; 3]| of[number(b) as usize];
+        match a {
+            Act::Move { to, flags } => {
+                self.mouse.post(5, to, 0, 0, flags, pt(to.x - self.last.x, to.y - self.last.y));
+                self.last = to;
+            }
+            Act::Drag { to, button, flags } => {
+                self.mouse.post(kind(button, [6, 7, 27]), to, number(button), 1, flags, pt(to.x - self.last.x, to.y - self.last.y));
+                self.last = to;
+            }
+            Act::Press { at, button, clicks, flags } => {
+                self.mouse.post(kind(button, [1, 3, 25]), at, number(button), clicks, flags, Point::default());
+            }
+            Act::Release { at, button, clicks, flags } => self.mouse.post(kind(button, [2, 4, 26]), at, number(button), clicks, flags, Point::default()),
+            Act::Scroll { x, y, flags } => self.mouse.scroll(x, y, flags),
+            Act::Key { code, flags } => ffi::press(code, flags),
+            Act::Beep => ffi::beep(),
+            Act::Look(ask) => {
+                let front = ffi::front_app();
+                let read = move || {
+                    let r = ffi::pooled(|| targets::read(front, false));
+                    if r.took > Duration::from_millis(250) {
+                        eprintln!("keyhop: finding {} hints took {:?} ({} elements asked)", r.found.len(), r.took, r.asked);
+                    }
+                    post(Event::Targets(ask, r.found));
+                };
+                drop(std::thread::Builder::new().name("hints".into()).spawn(read));
+            }
+        }
+    }
+
+    // --- Settings ---------------------------------------------------------------------------
+
+    /// Take over the settings file if it has changed.
+    fn refresh(&mut self) {
+        let t = changed_at();
+        if t != self.stamp && self.unsaved.is_empty() {
+            self.reload();
+        }
+    }
+
+    fn reload(&mut self) {
+        self.stamp = changed_at();
+        self.engine.cfg = load();
+        self.redraw();
+        self.remap(!self.locked);
+    }
+
+    /// It takes a moment until a new keyboard can be told anything, and longer over Bluetooth.
+    fn remap_soon(&mut self) {
+        self.remap_at = [0.2, 1.0, 4.0].map(|s| ffi::now() + s).into();
+    }
+
+    /// `there`: whether Keyhop can do its part of it.
+    fn remap(&mut self, there: bool) {
+        // The sandbox runs beside the real thing and must not change anybody's keys.
+        if !self.dry {
+            self.engine.spare = remap::apply(&self.engine.cfg, there);
+        }
+    }
+
+    fn redraw(&mut self) {
+        self.redraw_at = None;
+        let s = screens();
+        self.engine.set_screens(s.iter().map(|x| x.0).collect());
+        self.overlay = Overlay::new(&self.engine.cfg, &s);
+        self.frames = Frames::new(frame);
+    }
+
+    /// A setting changes now, and in the file once it has stayed the same for a moment.
+    fn change(&mut self, n: N, v: f64) {
+        self.engine.cfg.set(n, v);
+        self.unsaved.retain(|(x, _)| *x != n);
+        self.unsaved.push((n, self.engine.cfg.n(n)));
+        let soon = Some(ffi::now() + 0.4);
+        self.save_at = soon;
+        match n {
+            N::Opacity => self.overlay.strength(&self.engine.cfg),
+            _ if NUMS[n as usize].section == "look" => self.redraw_at = soon,
+            _ => {}
+        }
+    }
+
+    fn save(&mut self) {
+        self.save_at = None;
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let changes: Vec<_> = std::mem::take(&mut self.unsaved).into_iter().map(|(n, v)| config::number(n, v)).collect();
+        match config::save(&changes) {
+            Ok(()) => self.stamp = changed_at(),
+            Err(e) => eprintln!("keyhop: the settings were not saved: {e}"),
+        }
+    }
+
+    fn open_settings(&mut self) {
+        let p = self.panel.get_or_insert_with(Panel::new);
+        p.show_values(&self.engine.cfg);
+        p.open(self.dry);
+    }
+
+    // --- The command line -------------------------------------------------------------------
+
+    fn command(&mut self, args: &[String]) -> Reply {
+        let now = ffi::now();
+        self.refresh();
+        self.look();
+        match args.first().map_or("", String::as_str) {
+            "grid" => self.engine.toggle_grid(),
+            "free" => self.engine.toggle_free(now),
+            "hints" => self.engine.toggle_hints(now),
+            "settings" => self.open_settings(),
+            "reload" => self.reload(),
+            "quit" => {}
+            "status" => {
+                let v = self.engine.view();
+                let yes = |b: bool| if b { "on" } else { "off" };
+                return Ok(format!(
+                    "grid {}, hints {}, free mode {}, password field guard {}, listening to {}, {} hot keys, {} display(s)",
+                    yes(v.grid.is_some()),
+                    yes(v.hints.is_some()),
+                    yes(v.free),
+                    yes(self.guarded),
+                    if self.listening { "keys" } else { "modifiers only" },
+                    self.hot.len(),
+                    self.engine.screens().len()
+                ));
+            }
+            other => return Err(format!("unknown command '{other}'; see keyhop help")),
+        }
+        self.settle();
+        Ok(String::new())
+    }
+}
