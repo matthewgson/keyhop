@@ -33,3 +33,8 @@ third = { cols = 2, rows = 1, keys = ['f17', 'c'] }
 [grid.keys]
 hide = 'f18'
 back = ''
+[monitor.keys]
+volume-up = 'volume-up'
+mute = 'mute'
+brightness-up = ['brightness-up', 'cmd-f17']
+brightness-down = 'brightness-down'

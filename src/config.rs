@@ -31,6 +31,8 @@ pub enum N {
     FineText,
     RingSize,
     LabelSize,
+    VolumeStep,
+    BrightnessStep,
 }
 
 pub struct Num {
@@ -49,7 +51,7 @@ const fn num(n: N, at: (&'static str, &'static str), label: &'static str, unit: 
     Num { n, section: at.0, key: at.1, label, unit, min: range.0, max: range.1, step: range.2 }
 }
 
-pub const NUMS: [Num; 21] = [
+pub const NUMS: [Num; 23] = [
     num(N::Speed, ("free", "speed"), "Pointer speed", "pt/s", (50.0, 2000.0, 10.0)),
     num(N::Faster, ("free", "faster"), "Faster, per key held", "×", (1.0, 8.0, 0.1)),
     num(N::Slower, ("free", "slower"), "Slower", "÷", (1.0, 10.0, 0.1)),
@@ -71,6 +73,8 @@ pub const NUMS: [Num; 21] = [
     num(N::FineText, ("look", "fine-text"), "Small letter size", "", (0.2, 1.0, 0.01)),
     num(N::RingSize, ("look", "ring-size"), "Free mode ring", "pt", (0.0, 120.0, 2.0)),
     num(N::LabelSize, ("look", "label-size"), "Hint labels", "pt", (8.0, 24.0, 1.0)),
+    num(N::VolumeStep, ("monitor", "volume-step"), "Volume, per press", "%", (0.25, 25.0, 0.25)),
+    num(N::BrightnessStep, ("monitor", "brightness-step"), "Brightness, per press", "%", (0.25, 25.0, 0.25)),
 ];
 
 /// A setting that is a key or several, in the order of the settings window.
@@ -83,7 +87,7 @@ const fn keys(section: &'static str, key: &'static str, label: &'static str) -> 
     Keys { section, key, label }
 }
 
-pub const KEYS: [Keys; 24] = [
+pub const KEYS: [Keys; 29] = [
     keys("start", "grid", "Grid"),
     keys("start", "free", "Free mode"),
     keys("start", "hints", "Hints"),
@@ -108,6 +112,11 @@ pub const KEYS: [Keys; 24] = [
     keys("grid.keys", "screen-left", "Display to the left"),
     keys("grid.keys", "screen-right", "Display to the right"),
     keys("hints", "keys", "Labels made of"),
+    keys("monitor.keys", "volume-up", "Louder"),
+    keys("monitor.keys", "volume-down", "Quieter"),
+    keys("monitor.keys", "mute", "Sound off and on"),
+    keys("monitor.keys", "brightness-up", "Brighter"),
+    keys("monitor.keys", "brightness-down", "Darker"),
 ];
 
 /// What a key from `[start]` opens.
@@ -171,6 +180,18 @@ const GRID: [(&str, GridAct); 5] = [
     ("screen-right", GridAct::ScreenRight),
 ];
 
+/// What a key does to the sound or to the display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Knob {
+    Louder,
+    Quieter,
+    Mute,
+    Brighter,
+    Darker,
+}
+const MONITOR: [(&str, Knob); 5] =
+    [("volume-up", Knob::Louder), ("volume-down", Knob::Quieter), ("mute", Knob::Mute), ("brightness-up", Knob::Brighter), ("brightness-down", Knob::Darker)];
+
 /// One level of the grid.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Level {
@@ -203,6 +224,7 @@ pub struct Config {
     pub free: Vec<(u16, FreeAct)>,
     pub grid: Vec<(Trigger, GridAct)>,
     pub hold_right: Mods,
+    pub monitor: Vec<(Trigger, Knob)>,
     pub font: String,
     pub colors: Vec<Color>,
     pub pick: Color,
@@ -240,6 +262,9 @@ impl Config {
     pub fn starts(&self, t: Trigger) -> Option<Start> {
         self.start.iter().find(|(x, _)| *x == t).map(|(_, a)| *a)
     }
+    pub fn knob(&self, t: Trigger) -> Option<Knob> {
+        self.monitor.iter().find(|(x, _)| *x == t).map(|(_, k)| *k)
+    }
     /// The keys of a setting from `KEYS`, by the names that the file has for them.
     pub fn names(&self, d: &Keys) -> Vec<String> {
         fn of<K, A: PartialEq>(all: &[(K, A)], acts: &[(&str, A)], key: &str, name: impl Fn(&K) -> String) -> Vec<String> {
@@ -248,6 +273,7 @@ impl Config {
         let one = |s: String| if s.is_empty() { vec![] } else { vec![s] };
         match (d.section, d.key) {
             ("start", k) => of(&self.start, &START, k, Trigger::to_string),
+            ("monitor.keys", k) => of(&self.monitor, &MONITOR, k, Trigger::to_string),
             ("free.keys", k) => of(&self.free, &FREE, k, |c| name_of(*c).to_string()),
             (_, "hold-to-right-click") => one(self.hold_right.name().to_string()),
             ("grid.keys", k) => of(&self.grid, &GRID, k, Trigger::to_string),
@@ -286,6 +312,12 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
         Ok(user) => {
             unknown(&user, &base, "", &mut wrong);
             c.read(&user, &mut wrong);
+            for (t, k) in &c.monitor {
+                if c.starts(*t).is_some() || c.off.contains(t) {
+                    let name = MONITOR.iter().find(|m| m.1 == *k).map_or("", |m| m.0);
+                    wrong.push(format!("monitor.keys.{name}: '{t}' does something else already"));
+                }
+            }
             for (t, a) in &c.grid {
                 let letter = |k: &&(char, u16)| Some(k.1) == t.plain();
                 if let Some(k) = c.levels.iter().flat_map(|l| &l.keys).chain(&c.hint_keys).find(letter) {
@@ -377,7 +409,11 @@ impl Config {
                 Ok(())
             });
         }
-        let triggers = |v: &Value| texts(v)?.into_iter().map(Trigger::parse).collect::<Result<Vec<_>, _>>();
+        let any = |v: &Value| texts(v)?.into_iter().map(Trigger::parse).collect::<Result<Vec<_>, _>>();
+        let triggers = |v: &Value| match any(v)?.iter().find(|t| matches!(t, Trigger::Media(_))) {
+            Some(t) => Err(format!("'{t}' works only in [monitor.keys]")),
+            None => any(v),
+        };
         let mut said = vec![];
         for (name, a) in START {
             take(&format!("start.{name}"), &mut |v| claim(&mut self.start, &mut said, triggers(v)?, a, &START));
@@ -412,6 +448,21 @@ impl Config {
                     return Err("only single keys and taps work here".into());
                 }
                 claim(&mut self.grid, &mut said, all, a, &GRID)
+            });
+        }
+        let mut said = vec![];
+        for (name, k) in MONITOR {
+            take(&format!("monitor.keys.{name}"), &mut |v| {
+                let all = any(v)?;
+                for t in &all {
+                    match t {
+                        Trigger::Media(_) => {}
+                        Trigger::Key { code, mods } if !keys::is_needed(*code) || mods & !keys::carbon::SHIFT != 0 => {}
+                        Trigger::Key { .. } => return Err(format!("'{t}' is needed for typing; add cmd, opt or ctrl")),
+                        _ => return Err(format!("'{t}': only keys and shortcuts work here")),
+                    }
+                }
+                claim(&mut self.monitor, &mut said, all, k, &MONITOR)
             });
         }
         take("grid.keys.hold-to-right-click", &mut |v| keys::held(v.str().ok_or("this should be a text")?).map(|m| self.hold_right = m));
@@ -605,6 +656,37 @@ mod tests {
         assert_eq!((c.only[0].0.as_str(), c.alone.len()), ("My Keyboard", 1));
         let (_, wrong) = parse("[keys]\nchange = { capslock = 'esc' }\nwith-fn = { h = 'west' }\nof = 'cmd-m'");
         assert_eq!(wrong, ["keys.of: there is no such setting", "keys.change: 'capslock' does not work here", "keys.with-fn: h: 'west' does not work here"]);
+    }
+
+    #[test]
+    fn volume_and_brightness_are_macos_s_unless_somebody_wants_them() {
+        let c = parse("").0;
+        assert!(c.monitor.is_empty() && [N::VolumeStep, N::BrightnessStep].map(|n| c.n(n)) == [6.25; 2]);
+        let all = "[monitor.keys]\nvolume-up = ['volume-up', 'ctrl-opt-=']\nvolume-down = 'volume-down'\nmute = 'mute'\nbrightness-up = ['brightness-up', 'f15']\nbrightness-down = 'brightness-down'";
+        let (c, wrong) = parse(all);
+        assert!(wrong.is_empty(), "{wrong:?}");
+        let knob = |t: &str| c.knob(Trigger::parse(t).unwrap());
+        assert_eq!((knob("volume-up"), knob("ctrl-opt-="), knob("f15"), knob("mute"), knob("ctrl-=")), (Some(Knob::Louder), Some(Knob::Louder), Some(Knob::Brighter), Some(Knob::Mute), None));
+        let shown = |c: &Config, key: &str| KEYS.iter().filter(|d| d.section == "monitor.keys" && d.key == key).flat_map(|d| c.names(d)).collect::<Vec<_>>();
+        assert_eq!((shown(&c, "volume-up"), shown(&c, "brightness-down")), (vec!["volume-up".into(), "ctrl-opt-=".into()], vec!["brightness-down".to_string()]));
+        // Typed into the window, a key moves over from where it was.
+        let d = KEYS.iter().find(|d| d.section == "monitor.keys" && d.key == "mute").unwrap();
+        let (changes, note) = keys_to(&c, d, "volume-down f13");
+        assert_eq!((changes.len(), note.as_str()), (2, "volume-down was “Quieter”, which has no key now."));
+        let (c, wrong) = parse(&changes.iter().fold(all.to_string(), |t, c| with(&t, c)));
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!((c.knob(Trigger::Media(1)), c.knob(Trigger::Media(7))), (Some(Knob::Mute), None));
+        // Whatever would leave somebody without a key.
+        for (bad, says) in [("a", "typing"), ("shift-a", "typing"), ("left", "typing"), ("esc", "typing"), ("tap left-cmd", "only keys"), ("louder", "not a key")] {
+            let (c, wrong) = parse(&format!("[monitor.keys]\nvolume-up = '{bad}'"));
+            assert!(wrong.len() == 1 && wrong[0].contains(says) && c.monitor.is_empty(), "{bad}: {wrong:?}");
+        }
+        for there in ["[start]\ngrid = 'f13'", "[keys]\noff = 'f13'"] {
+            assert_eq!(parse(&format!("{there}\n[monitor.keys]\nmute = 'f13'")).1, ["monitor.keys.mute: 'f13' does something else already"]);
+        }
+        for bad in ["[start]\ngrid = 'volume-up'", "[keys]\noff = 'mute'"] {
+            assert!(parse(bad).1[0].contains("works only in [monitor.keys]"));
+        }
     }
 
     #[test]

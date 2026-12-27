@@ -3,6 +3,8 @@
 mod above;
 mod app;
 mod config;
+mod ddc;
+mod dials;
 mod engine;
 mod ffi;
 mod focus;
@@ -11,6 +13,8 @@ mod hints;
 mod hotkeys;
 mod ipc;
 mod keys;
+mod levels;
+mod mac;
 mod overlay;
 mod remap;
 mod settings;
@@ -25,6 +29,9 @@ Keyhop: the mouse, on your keyboard
   keyhop targets [PID]       time how long finding the front window's hints takes
   keyhop keys on | off       change keys as `[keys]` says, on every keyboard; or have the original ones back
   keyhop keyboards           the keyboards by name, for `[keys.only]`
+  keyhop volume [WHAT]       say how loud it is, or: up, down, mute, 0 to 100
+  keyhop brightness [WHAT]   the same for the display in use: up, down, 0 to 100
+  keyhop monitors [ask]      how each one is controlled; or ask those again that refused commands
   keyhop settings            open the settings window
   keyhop status              what is on, and whether a password field guards the keyboard
   keyhop quit                stop it
@@ -144,6 +151,12 @@ fn draw(args: &[String]) -> i32 {
         }
         if what == "ring" {
             return Some(overlay::Ring::new(&cfg).snapshot(&cfg));
+        }
+        if what == "levels" {
+            let sign = |bright, level, muted| overlay::Sign { bright, level, muted };
+            let no = "This monitor does not let the Mac change its volume.";
+            let some = [(true, Ok(0.0), false), (true, Ok(0.6875), false), (true, Ok(1.0), false), (false, Ok(0.0625), false), (false, Ok(0.5), false), (false, Ok(1.0), false), (false, Ok(0.5), true), (false, Err(no), false)];
+            return Some(overlay::Gauge::snapshot(&cfg, &some.map(|(b, l, m)| sign(b, l, m))));
         }
         let screens = ffi::screens();
         if what == "hints" {

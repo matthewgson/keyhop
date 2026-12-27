@@ -22,6 +22,9 @@ pub fn name_of(code: u16) -> &'static str {
     NAMES.iter().find(|(_, c)| *c == code).map_or("", |(n, _)| n)
 }
 
+/// Keys that are no letters for macOS but orders, by its numbers for them.
+const MEDIA: [(&str, u8); 5] = [("volume-up", 0), ("volume-down", 1), ("brightness-up", 2), ("brightness-down", 3), ("mute", 7)];
+
 /// Caps Lock, which other programs must not see and `code` does not know.
 const CAPS_LOCK: u64 = 0x39;
 
@@ -62,6 +65,19 @@ const SILENT: [(u64, u16); 31] = [
 ];
 /// Enter, Tab, Space, Backspace and Esc: they type something or act, but come as hot keys as well.
 const COMING: [u16; 5] = [36, 48, 49, 51, 53];
+
+/// Whether a key for volume or brightness was pressed with modifiers that leave it to Keyhop, and if so, whether it asks for a
+/// small step. With Option alone, macOS opens a page of System Settings, and with Control or Cmd it does yet other things.
+pub fn media_step(flags: u64) -> Option<bool> {
+    // The kinds of modifiers, not the single keys: not every keyboard says which one it was.
+    let [shift, ctrl, opt, cmd] = [17, 18, 19, 20].map(|b| flags >> b & 1 != 0);
+    (!ctrl && !cmd && (!opt || shift)).then_some(opt)
+}
+
+/// Whether this key types or does something in every app, so that it cannot be a hot key all by itself.
+pub fn is_needed(code: u16) -> bool {
+    code <= 53 || matches!(code, 115..=117 | 119 | 121 | 123..=126)
+}
 
 /// Whether hot keys do not get this key in a password field.
 pub fn types(code: u16) -> bool {
@@ -190,6 +206,8 @@ pub enum Trigger {
     Tap(Mods),
     /// The same modifier once more, right after a tap. It counts as soon as it goes down.
     Twice(Mods),
+    /// A key of its own for volume or brightness, as on Apple's keyboards. It works with Shift and Option, too.
+    Media(u8),
     /// A key, for `[start]` with Carbon modifiers.
     Key { code: u16, mods: u32 },
 }
@@ -201,6 +219,9 @@ impl Trigger {
             if let Some(m) = t.strip_prefix(word) {
                 return Mods::parse(m.trim()).map(kind).ok_or(format!("'{}' is not a modifier such as left-cmd", m.trim()));
             }
+        }
+        if let Some(m) = MEDIA.iter().find(|m| m.0 == t) {
+            return Ok(Trigger::Media(m.1));
         }
         let (mut rest, mut mods) = (t.as_str(), 0);
         while let Some((first, more)) = rest.split_once('-').filter(|(f, m)| !f.is_empty() && !m.is_empty()) {
@@ -225,6 +246,7 @@ impl Trigger {
 impl std::fmt::Display for Trigger {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
+            Trigger::Media(n) => f.write_str(MEDIA.iter().find(|m| m.1 == *n).map_or("", |m| m.0)),
             Trigger::Tap(m) => write!(f, "tap {}", m.name()),
             Trigger::Twice(m) => write!(f, "twice {}", m.name()),
             Trigger::Key { code, mods } => {
@@ -288,6 +310,16 @@ mod tests {
         assert_eq!(Trigger::parse("-"), Ok(Trigger::Key { code: 27, mods: 0 }));
         assert_eq!(Trigger::parse("cmd--"), Ok(Trigger::Key { code: 27, mods: carbon::CMD }));
         assert!(Trigger::parse("tap g").is_err() && Trigger::parse("twice g").is_err() && Trigger::parse("hyper-g").is_err() && Trigger::parse("wat").is_err());
+    }
+
+    #[test]
+    fn keys_for_volume_and_brightness() {
+        assert_eq!((Trigger::parse("Volume-Up"), Trigger::parse("mute")), (Ok(Trigger::Media(0)), Ok(Trigger::Media(7))));
+        assert!(MEDIA.iter().all(|m| Trigger::parse(m.0).unwrap().to_string() == m.0 && Trigger::Media(m.1).plain().is_none()));
+        let (shift, ctrl, opt, cmd) = (1 << 17, 1 << 18, 1 << 19, 1 << 20);
+        assert_eq!([0, 1 << 23, 1 << 16, shift, shift | opt].map(media_step), [Some(false), Some(false), Some(false), Some(false), Some(true)]);
+        assert_eq!([opt, ctrl, cmd, ctrl | shift, cmd | opt | shift].map(media_step), [None; 5]);
+        assert!(is_needed(0) && is_needed(53) && is_needed(123) && is_needed(36) && !is_needed(105) && !is_needed(122));
     }
 
     #[test]

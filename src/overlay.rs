@@ -414,7 +414,106 @@ impl Labels {
     }
 }
 
+/// What the sign for volume or brightness says.
+pub struct Sign<'a> {
+    pub bright: bool,
+    pub level: Result<f64, &'a str>,
+    pub muted: bool,
+}
+
+/// How high volume or brightness is: comes up when it changes, and goes by itself.
+pub struct Gauge {
+    root: Layer,
+    panel: Layer,
+    icon: Layer,
+    track: Layer,
+    fill: Layer,
+    words: Layer,
+}
+
+const GAUGE: (f64, f64) = (250.0, 54.0);
+/// From the lower edge of the display.
+const GAUGE_UP: f64 = 110.0;
+
+impl Gauge {
+    pub fn new(cfg: &Config) -> Gauge {
+        let [root, panel, icon, track, fill, words] = [(); 6].map(|()| Layer::new());
+        panel.fill([0.07, 0.08, 0.1, 0.96]);
+        panel.round(15.0);
+        msg!((); panel.0.id(), c"setBorderWidth:", f64 = 1.0);
+        msg!((); panel.0.id(), c"setBorderColor:", Id = ffi::color([1.0, 1.0, 1.0, 0.16]).id());
+        track.fill([1.0, 1.0, 1.0, 0.2]);
+        fill.fill(cfg.ring);
+        [&track, &fill].iter().for_each(|l| l.round(3.0));
+        [&icon, &track, &fill, &words].iter().for_each(|l| panel.add(l));
+        root.add(&panel);
+        Gauge { root, panel, icon, track, fill, words }
+    }
+    /// How wide it has to be. The letters are all 0.6 of their size wide.
+    fn width(sign: &Sign) -> f64 {
+        sign.level.map_or_else(|why| 62.0 + why.chars().count() as f64 * 13.0 * 0.602 + 20.0, |_| GAUGE.0)
+    }
+    /// Call inside `at_once`.
+    fn update(&self, cfg: &Config, sign: &Sign, scale: f64) {
+        let (w, h) = (Self::width(sign), GAUGE.1);
+        self.root.frame(Rect::new(0.0, 0.0, w, h));
+        self.root.opacity(1.0);
+        self.panel.frame(Rect::new(0.0, 0.0, w, h));
+        let v = sign.level.unwrap_or(0.0);
+        let icon = match (sign.bright, sign.muted, v) {
+            (true, ..) if v < 0.5 && sign.level.is_ok() => "sun.min.fill",
+            (true, ..) => "sun.max.fill",
+            (_, false, v) if v > 0.66 => "speaker.wave.3.fill",
+            (_, false, v) if v > 0.33 => "speaker.wave.2.fill",
+            (_, false, v) if v > 0.0 => "speaker.wave.1.fill",
+            _ => "speaker.slash.fill",
+        };
+        if let Some((img, size)) = ffi::symbol(icon, 21.0, scale, WHITE) {
+            // The waves grow to the right of a speaker that stays where it is.
+            let x = if sign.bright { 31.0 - size.x / 2.0 } else { 18.0 };
+            self.icon.picture(&img, scale);
+            self.icon.frame(snap(Rect::new(x, (h - size.y) / 2.0, size.x, size.y), scale));
+        }
+        self.track.hidden(sign.level.is_err());
+        self.fill.hidden(v <= 0.0);
+        let (left, long) = (60.0, w - 60.0 - 56.0);
+        self.track.frame(Rect::new(left, h / 2.0 - 3.0, long, 6.0));
+        // Never narrower than its two round ends.
+        self.fill.frame(Rect::new(left, h / 2.0 - 3.0, (long * v).max(6.0), 6.0));
+        // What is muted is still there, but not to be heard.
+        self.fill.opacity(if sign.muted { 0.35 } else { 1.0 });
+        let (text, area) = match sign.level {
+            Ok(v) => (format!("{:.0}", v * 100.0), Rect::new(w - 52.0, 0.0, 44.0, h)),
+            Err(why) => (why.to_string(), Rect::new(54.0, 0.0, w - 62.0, h)),
+        };
+        let c = Canvas::new((area.w * scale) as usize, (area.h * scale) as usize);
+        c.letter(&text, &cfg.label_font, 13.0 * scale, pt(area.w * scale / 2.0, area.h * scale / 2.0), WHITE, 0.0);
+        self.words.picture(&c.picture(), scale);
+        self.words.frame(area);
+    }
+    fn place(sign: &Sign, screen: Rect) -> Rect {
+        let w = Self::width(sign);
+        Rect::new(screen.x + ((screen.w - w) / 2.0).round(), screen.bottom() - GAUGE_UP - GAUGE.1, w, GAUGE.1)
+    }
+    /// Several of them over dark and light.
+    pub fn snapshot(cfg: &Config, signs: &[Sign]) -> Cf {
+        let (scale, wide) = (2.0, signs.iter().map(Self::width).fold(0.0, f64::max) + 40.0);
+        let all = Canvas::new((wide * 2.0 * scale) as usize, (signs.len() as f64 * 80.0 * scale) as usize);
+        for (i, back) in [[0.12, 0.13, 0.16, 1.0], [0.97, 0.97, 0.97, 1.0]].into_iter().enumerate() {
+            all.fill(Rect::new(i as f64 * wide * scale, 0.0, wide * scale, all.h), back);
+            for (j, sign) in signs.iter().enumerate() {
+                let g = Gauge::new(cfg);
+                at_once(|| g.update(cfg, sign, scale));
+                all.layer_at(g.root.0.id(), scale, pt(i as f64 * wide + 20.0, (signs.len() - 1 - j) as f64 * 80.0 + 13.0));
+            }
+        }
+        all.picture()
+    }
+}
+
 pub struct Overlay {
+    /// Made when first needed.
+    gauge: Option<(Gauge, Window)>,
     /// In the engine's order of displays.
     boards: Vec<(Board, Window)>,
     ring: (Ring, Window),
@@ -442,7 +541,7 @@ impl Overlay {
             more = Some(((ring, w), (labels, v)));
         });
         let (ring, labels) = more.expect("just made");
-        Overlay { boards, ring, labels, screens: screens.iter().map(|s| s.0).collect(), shown: View::default() }
+        Overlay { gauge: None, boards, ring, labels, screens: screens.iter().map(|s| s.0).collect(), shown: View::default() }
     }
 
     pub fn show(&mut self, cfg: &Config, v: View, marks: &[Mark], pointer: Point) {
@@ -474,6 +573,25 @@ impl Overlay {
             self.ring.1.show(v.free && ring);
         }
         self.shown = v;
+    }
+
+    /// Show how high volume or brightness is, on this display.
+    pub fn level(&mut self, cfg: &Config, sign: &Sign, screen: Rect) {
+        let r = Gauge::place(sign, screen);
+        let (g, w) = self.gauge.get_or_insert_with(|| {
+            let g = Gauge::new(cfg);
+            let w = Window::new(r, &g.root);
+            (g, w)
+        });
+        let scale = msg!(f64; w.0.id(), c"backingScaleFactor").max(1.0);
+        w.cover(r);
+        at_once(|| g.update(cfg, sign, scale));
+        w.show(true);
+    }
+    /// Let it fade away, and once it has (`gone`), take it off the screen.
+    pub fn level_out(&self, gone: bool) {
+        let Some((g, w)) = &self.gauge else { return };
+        if gone { w.show(false) } else { g.root.opacity(0.0) }
     }
 
     fn hints(&mut self, cfg: &Config, now: Option<&(u32, Vec<usize>)>, marks: &[Mark]) {

@@ -10,11 +10,13 @@ use std::cell::{Cell, RefCell};
 const WIDTH: f64 = 860.0;
 /// Where the keys begin.
 const HALF: f64 = 510.0;
-const ROW: f64 = 25.0;
-const HEAD: f64 = 34.0;
+const ROW: f64 = 23.0;
+const HEAD: f64 = 30.0;
 const FOOT: f64 = 100.0;
+/// Its keys are on the left, right below its numbers. The others are on the right.
+const BELOW: &str = "monitor.keys";
 
-const HELP: &str = "A key is its name: h, 5, space, enter, esc, left, f13. Put a space between several of them. “tap left-cmd” is a modifier \
+const HELP: &str = "A key is its name: h, 5, space, esc, left, f13, volume-up. Put a space between several of them. “tap left-cmd” is a modifier \
     pressed alone, “twice left-cmd” a double tap, “ctrl-opt-g” a shortcut.";
 
 pub struct Panel {
@@ -42,6 +44,7 @@ fn title(section: &str) -> &str {
         "free.keys" => "Free mode keys",
         "grid.keys" => "Grid keys",
         "hints" => "Hint keys",
+        "monitor" | "monitor.keys" => "Volume and brightness",
         _ => "Looks",
     }
 }
@@ -96,7 +99,8 @@ impl Panel {
         fn tall(sections: &[&str]) -> f64 {
             sections.len() as f64 * ROW + sections.chunk_by(|a, b| a == b).count() as f64 * HEAD
         }
-        let height = tall(&NUMS.map(|d| d.section)).max(tall(&KEYS.map(|d| d.section))) + FOOT + 10.0;
+        let (below, right): (Vec<_>, Vec<_>) = KEYS.iter().map(|d| d.section).partition(|s| *s == BELOW);
+        let height = (tall(&NUMS.map(|d| d.section)) + below.len() as f64 * ROW).max(tall(&right)) + FOOT + 10.0;
         let size = Rect::new(0.0, 0.0, WIDTH, height);
         let w = msg!(Id; ffi::class(c"NSWindow"), c"alloc");
         // Titled and closable.
@@ -159,17 +163,22 @@ impl Panel {
             rows.push((Cf::keep(control).expect("a control"), text));
         }
         let mut keys = vec![];
+        // Where the left column has come to.
+        let mut below = y;
         (y, section) = (height - 4.0, "");
         for (i, d) in KEYS.iter().enumerate() {
-            if d.section != section {
+            // Its label, its field, and how wide that is.
+            let (x, field, wide) = if d.section == BELOW { (20.0, 212.0, 270.0) } else { (HALF, HALF + 150.0, WIDTH - HALF - 170.0) };
+            let y = if d.section == BELOW { &mut below } else { &mut y };
+            if d.section != section && d.section != BELOW {
                 section = d.section;
-                y -= HEAD;
-                label(title(section), Rect::new(HALF, y + 4.0, 300.0, 18.0), false, true);
+                *y -= HEAD;
+                label(title(section), Rect::new(HALF, *y + 4.0, 300.0, 18.0), false, true);
             }
-            y -= ROW;
-            label(d.label, Rect::new(HALF, y + 4.0, 140.0, 17.0), true, false);
+            *y -= ROW;
+            label(d.label, Rect::new(x, *y + 4.0, field - x - 12.0, 17.0), true, false);
             let f = msg!(Id; ffi::class(c"NSTextField"), c"textFieldWithString:", Id = cfstr("").id());
-            msg!((); f, c"setFrame:", Rect = Rect::new(HALF + 150.0, y + 2.0, WIDTH - HALF - 170.0, 22.0));
+            msg!((); f, c"setFrame:", Rect = Rect::new(field, *y + 2.0, wide, 22.0));
             msg!((); f, c"setFont:", Id = msg!(Id; ffi::class(c"NSFont"), c"monospacedSystemFontOfSize:weight:", f64 = 12.0, f64 = 0.0));
             msg!((); f, c"setTarget:", Id = t);
             msg!((); f, c"setAction:", Id = ffi::sel(c"typed:"));

@@ -7,12 +7,20 @@
 //!   press has +l             wait until Keyhop has the keyboard, or stop: letters must not reach any app
 //!   press lock ... unlock    say that the screen is locked, to the sandbox only
 //!   press quiet              wait until nobody has typed for a second
+//!   press +cmd-f17           a shortcut          press +brightness-up =brightness-up    a key of that kind, and its repeat
 use std::ffi::c_void;
 type Id = *mut c_void;
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn EnableSecureEventInput() -> i32;
     fn DisableSecureEventInput() -> i32;
+}
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+unsafe extern "C" {
+    fn objc_getClass(n: *const std::ffi::c_char) -> Id;
+    fn sel_registerName(n: *const std::ffi::c_char) -> Id;
+    fn objc_msgSend();
 }
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -27,9 +35,28 @@ unsafe extern "C" {
     fn CFNotificationCenterPostNotification(c: Id, name: Id, object: Id, info: Id, at_once: u8);
     fn CFStringCreateWithCString(a: Id, s: *const std::ffi::c_char, enc: u32) -> Id;
 }
-const KEYS: [(&str, u16); 8] = [("f13", 105), ("f16", 106), ("f17", 64), ("f18", 79), ("f19", 80), ("l", 37), ("c", 8), ("space", 49)];
+const KEYS: [(&str, u16); 10] = [("f1", 122), ("f2", 120), ("f13", 105), ("f16", 106), ("f17", 64), ("f18", 79), ("f19", 80), ("l", 37), ("c", 8), ("space", 49)];
 /// Key, its flags when down.
 const MODIFIERS: [(&str, u16, u64); 3] = [("right-cmd", 54, 0x10_0110), ("right-ctrl", 62, 0x4_2100), ("fn", 63, 0x80_0100)];
+
+/// The keys for volume and brightness, by macOS's numbers. Only for a sandbox that keeps them from macOS.
+const MEDIA: [(&str, i64); 5] = [("unused", 100), ("volume-up", 0), ("brightness-up", 2), ("brightness-down", 3), ("mute", 7)];
+
+/// An event as macOS makes it from such a key.
+unsafe fn media(key: i64, how: &str, flags: u64) -> Id {
+    type Make = unsafe extern "C" fn(Id, Id, u64, [f64; 2], u64, f64, isize, Id, i16, isize, isize) -> Id;
+    type Get = unsafe extern "C" fn(Id, Id) -> Id;
+    let data = key << 16 | if how == "-" { 0xb00 } else { 0xa00 } | i64::from(how == "=");
+    unsafe {
+        let send = objc_msgSend as *const ();
+        let make = std::mem::transmute::<*const (), Make>(send);
+        let sel = sel_registerName(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:".as_ptr());
+        let e = make(objc_getClass(c"NSEvent".as_ptr()), sel, 14, [0.0; 2], flags, 0.0, 0, std::ptr::null_mut(), 8, data as isize, -1);
+        let e = std::mem::transmute::<*const (), Get>(send)(e, sel_registerName(c"CGEvent".as_ptr()));
+        CGEventSetFlags(e, flags);
+        e
+    }
+}
 
 /// Whether `ok` came true within so many milliseconds.
 fn wait(ms: u32, ok: impl Fn() -> bool) -> bool {
@@ -83,10 +110,13 @@ fn main() {
                 CGEventSetType(e, 12);
                 CGEventSetFlags(e, if how == "+" { *flags } else { 0x100 });
                 e
+            } else if let Some((_, k)) = MEDIA.iter().find(|m| m.0 == key.trim_start_matches("fine-")) {
+                media(*k, how, if key.starts_with("fine-") { 0xa_0000 } else { 0 })
             } else {
-                let k = KEYS.iter().find(|k| k.0 == key).expect("one of KEYS or MODIFIERS").1;
+                let (cmd, key) = key.strip_prefix("cmd-").map_or((0, key), |k| (0x10_0008, k));
+                let k = KEYS.iter().find(|k| k.0 == key).expect("one of KEYS, MODIFIERS or MEDIA").1;
                 let e = CGEventCreateKeyboardEvent(src, k, how != "-");
-                CGEventSetFlags(e, if k < 50 { 0x100 } else { 0x80_0100 });
+                CGEventSetFlags(e, cmd | if k < 50 { 0x100 } else { 0x80_0100 });
                 CGEventSetIntegerValueField(e, 8, i64::from(how == "="));
                 e
             };

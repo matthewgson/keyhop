@@ -109,3 +109,24 @@ label = '#ffd60af2'         # of hints
 label-text = '#000000'
 label-size = 12
 label-font = 'JetBrainsMono-Bold'
+
+# --- Volume and brightness, of any monitor ----------------------------------------------------
+
+# By default, macOS keeps the keys for these. To let Keyhop have them, name them here:
+#   volume-up = 'volume-up'
+#   volume-down = 'volume-down'
+#   mute = 'mute'
+#   brightness-up = 'brightness-up'
+#   brightness-down = 'brightness-down'
+# Or give it shortcuts: ['volume-up', 'ctrl-opt-=']. Brightness is that of the display with the window you
+# are using, volume that of whatever plays the sound.
+[monitor]
+volume-step = 6.25          # percent for each press; a quarter of it with Shift and Option held
+brightness-step = 6.25
+
+[monitor.keys]
+volume-up = ''
+volume-down = ''
+mute = ''
+brightness-up = ''
+brightness-down = ''

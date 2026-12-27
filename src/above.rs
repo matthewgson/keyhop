@@ -1,7 +1,7 @@
 //! Above permission alerts and password prompts. Those are in a layer of the screen of their own, and no
 //! window level, not even the highest, reaches over it. The only way there is a layer that is higher still.
 //!
-//! These are the only private functions in Keyhop: macOS has no public ones for this. They are looked up
+//! These functions are private: macOS has no public ones for this. (The others are in `mac.rs`.) They are looked up
 //! by name, so if a later macOS drops them, the grid is where any other window can be.
 
 use crate::ffi::{self, Id, msg};

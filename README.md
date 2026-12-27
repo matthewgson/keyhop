@@ -94,6 +94,33 @@ Run `keyhop keys on` once, so that what System Settings says about the same keys
 
 macOS itself does the changing, before any app sees the key, so it costs nothing while you type and works in password fields. There is no driver, and nothing runs as root. In turn it covers only what you see above. For more, there is [Karabiner-Elements](https://karabiner-elements.pqrs.org).
 
+## Volume and brightness, of any monitor
+
+The keys for volume and brightness can work for external monitors as well. By default macOS keeps them; this gives them to Keyhop:
+
+```toml
+[monitor.keys]
+volume-up = 'volume-up'
+volume-down = 'volume-down'
+mute = 'mute'
+brightness-up = 'brightness-up'
+brightness-down = 'brightness-down'
+```
+
+If your keyboard has no such keys, use others, or both: `['brightness-up', 'f2']` or `['brightness-up', 'ctrl-opt-=']`. Plain F1 to F20 will do if no app of yours needs them. `volume-step` and `brightness-step` say how much a press changes, and with <kbd>⇧</kbd><kbd>⌥</kbd> held it is a quarter of that.
+
+**Brightness** is that of the display with the window you are using:
+
+- The Mac's own display and Apple's: macOS sets the backlight.
+- Other monitors get a command over the cable (DDC/CI), as if you had used the monitor's own buttons.
+- If a monitor does not take commands, Keyhop makes its picture darker instead. That does not save power, but it works with every monitor, and it is undone by itself should Keyhop ever crash.
+
+**Volume** is that of whatever plays the sound. If that is a monitor, it has to take commands, or its volume cannot be changed from the Mac. Keyhop then says so.
+
+Some monitors and adapters go black for a while when a Mac sends them any command. So Keyhop asks each monitor once, and only when you first press such a key for it. One that refuses, or is gone within ten seconds, is never asked again. After you have changed the cable or the adapter, `keyhop monitors ask` gives it another chance.
+
+On the command line: `keyhop brightness 40`, `keyhop volume up`, and `keyhop monitors` for how each one is controlled.
+
 ## Password fields and prompts
 
 In a password field, macOS gives the keys only to the app that has the keyboard. So while the grid, hints or free mode are on, Keyhop takes the keyboard itself, with an invisible panel. The app stays in front, and its field has the keyboard again as soon as you are done. macOS's own password boxes, such as the one with *Always Allow*, no longer give the keyboard away once you have typed in them. So there, for as long as Keyhop is on, your letters become keys that type nothing, and it hears those. They are letters again as soon as you are done, even if Keyhop were to crash.
@@ -104,7 +131,7 @@ In a password field, macOS gives the keys only to the app that has the keyboard.
 - If a prompt appears while the pointer is moving, the pointer stops when you let go of the key. It never drifts off.
 - The login window and the lock screen are out of reach for every app.
 
-To be above permission alerts, Keyhop uses a few private functions of macOS, all in [`above.rs`](src/above.rs). Should they go away one day, the grid is below those alerts and everything else works as before.
+To be above permission alerts, Keyhop uses a few private functions of macOS, all in [`above.rs`](src/above.rs). Should they go away one day, the grid is below those alerts and everything else works as before. Those for the brightness of displays are in [`mac.rs`](src/mac.rs).
 
 ## Speed
 

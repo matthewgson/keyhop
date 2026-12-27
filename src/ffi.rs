@@ -1,5 +1,5 @@
 //! Hand-written bindings to the system frameworks, and thin safe wrappers around them. Public
-//! functions only, except in `above.rs`. Apple silicon only: `msg!` relies on its calling convention.
+//! functions only: private ones are in `above.rs` and `mac.rs`. Apple silicon only: `msg!` relies on its calling convention.
 
 #![allow(non_upper_case_globals)]
 
@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn CFDictionaryGetValue(d: Id, k: Id) -> Id;
     fn CFGetTypeID(o: Id) -> usize;
     fn CFArrayGetTypeID() -> usize;
+    fn CFStringGetTypeID() -> usize;
     fn CFArrayGetCount(a: Id) -> isize;
     fn CFArrayGetValueAtIndex(a: Id, i: isize) -> Id;
     fn CFNumberCreate(a: Id, kind: isize, v: *const c_void) -> Id;
@@ -200,6 +201,10 @@ pub fn number(n: Id) -> i64 {
         unsafe { CFNumberGetValue(n, INT64, (&raw mut v).cast()) };
     }
     v
+}
+/// A text, if that is what it is.
+pub fn string(o: Id) -> Option<String> {
+    if o.is_null() || unsafe { CFGetTypeID(o) != CFStringGetTypeID() } { None } else { text(o) }
 }
 pub fn text(s: Id) -> Option<String> {
     let mut b = [0u8; 256];
@@ -399,6 +404,8 @@ type TapFn = extern "C" fn(Id, u32, Id, Id) -> Id;
 pub const KEY_DOWN: u32 = 10;
 pub const KEY_UP: u32 = 11;
 pub const FLAGS_CHANGED: u32 = 12;
+/// Everything that is no key, no click and no scrolling, such as the keys for volume and brightness.
+pub const SYSTEM: u32 = 14;
 
 /// A tap at the point where events enter the system, ahead of everything else.
 pub struct Tap(Cf);
@@ -422,6 +429,22 @@ impl Tap {
 /// Key number, flags, and whether it is a repeat.
 pub fn key_of(e: Id) -> (u16, u64, bool) {
     unsafe { (CGEventGetIntegerValueField(e, 9) as u16, CGEventGetFlags(e), CGEventGetIntegerValueField(e, 8) != 0) }
+}
+
+/// The number of a key for volume, brightness and the like, whether it is down, or repeats, and the flags. Nothing for other events
+/// of the kind `SYSTEM`.
+pub fn media_of(e: Id) -> Option<(u8, bool, bool, u64)> {
+    let n = msg!(Id; class(c"NSEvent"), c"eventWithCGEvent:", Id = e);
+    if n.is_null() || msg!(i16; n, c"subtype") != 8 {
+        return None;
+    }
+    let data = msg!(isize; n, c"data1");
+    let state = data >> 8 & 0xff;
+    (state == 0xa || state == 0xb).then(|| ((data >> 16 & 0xff) as u8, state == 0xa, data & 1 != 0, unsafe { CGEventGetFlags(e) }))
+}
+/// How long macOS waits until a key that is held repeats, and between two of those.
+pub fn key_repeat() -> (f64, f64) {
+    (msg!(f64; class(c"NSEvent"), c"keyRepeatDelay"), msg!(f64; class(c"NSEvent"), c"keyRepeatInterval"))
 }
 
 /// A key event as a keyboard would make it, already owned by whoever gets it.
@@ -514,6 +537,11 @@ pub fn screens() -> Vec<(Rect, f64)> {
     })
 }
 
+/// Where a display is.
+pub fn bounds(display: u32) -> Rect {
+    unsafe { CGDisplayBounds(display) }
+}
+
 /// The same rectangle as AppKit counts: from the bottom left of the main display.
 pub fn to_appkit(r: Rect) -> Rect {
     let h = unsafe { CGDisplayBounds(CGMainDisplayID()) }.h;
@@ -582,6 +610,29 @@ impl Canvas {
         msg!((); root, c"renderInContext:", Id = self.cg.0);
         unsafe { CGContextScaleCTM(self.cg.0, 1.0 / scale, 1.0 / scale) };
     }
+}
+
+/// One of macOS's own symbols as a picture, `size` points high as a letter would be, and its size in points.
+pub fn symbol(name: &str, size: f64, scale: f64, ink: [f64; 4]) -> Option<(Cf, Point)> {
+    let img = msg!(Id; class(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", Id = cfstr(name).0, Id = NIL);
+    if img.is_null() {
+        return None;
+    }
+    let kind = class(c"NSImageSymbolConfiguration");
+    let color = msg!(Id; class(c"NSColor"), c"colorWithSRGBRed:green:blue:alpha:", f64 = ink[0], f64 = ink[1], f64 = ink[2], f64 = ink[3]);
+    // As many points as there will be pixels.
+    let how = msg!(Id; kind, c"configurationWithPointSize:weight:", f64 = size * scale, f64 = 0.0);
+    let how = msg!(Id; how, c"configurationByApplyingConfiguration:", Id = msg!(Id; kind, c"configurationWithHierarchicalColor:", Id = color));
+    let img = msg!(Id; img, c"imageWithSymbolConfiguration:", Id = how);
+    let r = msg!(Point; img, c"size");
+    let c = Canvas::new(r.x.ceil() as usize, r.y.ceil() as usize);
+    let context = class(c"NSGraphicsContext");
+    let cg = msg!(Id; context, c"graphicsContextWithCGContext:flipped:", Id = c.cg.0, bool = false);
+    msg!((); context, c"saveGraphicsState");
+    msg!((); context, c"setCurrentContext:", Id = cg);
+    msg!((); img, c"drawInRect:", Rect = Rect::new(0.0, 0.0, r.x, r.y));
+    msg!((); context, c"restoreGraphicsState");
+    Some((c.picture(), pt(r.x.ceil() / scale, r.y.ceil() / scale)))
 }
 
 /// For a font that is not installed, macOS takes Helvetica, whose letters all differ in width.

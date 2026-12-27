@@ -4,7 +4,8 @@
 //! mode are on, a tap in front of all apps hears every key and can take it away before anyone sees it.
 //! macOS hides keys from taps while a password field guards the keyboard; see `focus.rs` for that.
 
-use crate::config::{self, Config, KEYS, N, NUMS};
+use crate::config::{self, Config, KEYS, Knob, N, NUMS};
+use crate::dials::{Dial, Outcome};
 use crate::engine::{Act, Button, Engine};
 use crate::ffi::{self, Frames, Id, Mouse, NIL, Source, Tap, Timer, msg, name};
 use crate::focus::Focus;
@@ -12,7 +13,8 @@ use crate::geom::{Point, Rect, pt};
 use crate::hotkeys::{Combo, HotKeys};
 use crate::ipc::{self, Reply};
 use crate::keys::{self, Mods, Trigger, carbon, is_function_key, own_flags};
-use crate::overlay::Overlay;
+use crate::levels::{self, Job};
+use crate::overlay::{Overlay, Sign};
 use crate::remap;
 use crate::settings::Panel;
 use crate::targets;
@@ -29,6 +31,8 @@ pub enum Event {
     Stop,
     /// What can be clicked, for the `Act::Look` of this number.
     Targets(u32, Vec<Rect>),
+    /// Volume or brightness has changed, or could not be.
+    Level(Outcome),
 }
 
 static INBOX: Mutex<Vec<Event>> = Mutex::new(vec![]);
@@ -128,6 +132,17 @@ struct App {
     unsaved: Vec<(N, f64)>,
     save_at: Option<f64>,
     redraw_at: Option<f64>,
+    /// Hears the keys for volume and brightness, if the settings give them to Keyhop.
+    media: Option<Tap>,
+    /// Those of them that are down and that macOS must not hear of.
+    media_down: Vec<u8>,
+    levels: mpsc::Sender<Job>,
+    /// A shortcut for volume or brightness that is held, and when it repeats.
+    held_knob: Option<(u16, Knob, f64)>,
+    /// When to dim pictures again: macOS makes them bright when it wakes up or when displays come and go.
+    dim_at: Vec<f64>,
+    /// When the sign for volume or brightness goes, and whether it is fading already.
+    sign_until: Option<(f64, bool)>,
     /// When to look at the keyboards again, as some have come or gone.
     remap_at: Vec<f64>,
     /// For tests: say what would happen instead of doing it.
@@ -156,6 +171,7 @@ pub fn run() -> Result<(), String> {
     remap::watch(keyboards_changed);
     let a = ffi::pooled(App::start)?;
     APP.with(|slot| *slot.borrow_mut() = Some(a));
+    with(App::hear_media);
     with(App::settle);
     drain(NIL);
     msg!((); app, c"run");
@@ -218,6 +234,7 @@ fn watch_sleep() {
         with(|a| {
             a.engine.rest_free();
             a.remap_soon();
+            a.dim_soon();
             a.settle();
         });
     }
@@ -267,6 +284,14 @@ extern "C" fn drain(_: Id) {
                 a.engine.targets(ask, &found);
                 a.settle();
             })),
+            Event::Level(o) => drop(with(|a| {
+                a.show_level(&o);
+                a.settle();
+            })),
+            // The answer to these comes from another thread.
+            Event::Cli { args, reply } if matches!(args.first().map_or("", String::as_str), "volume" | "brightness" | "monitors") => {
+                with(|a| a.levels_command(&args, reply));
+            }
             Event::Cli { args, reply } => {
                 let quit = args.first().is_some_and(|a| a == "quit");
                 let _ = reply.send(with(|a| a.command(&args)).unwrap_or_else(|| Err("Keyhop is busy".into())));
@@ -342,6 +367,16 @@ extern "C" fn on_modifier(_: Id, kind: u32, e: Id, _: Id) -> Id {
     e
 }
 
+/// A key for volume or brightness, or something else of that kind, of which there is a lot.
+extern "C" fn on_media(_: Id, kind: u32, e: Id, _: Id) -> Id {
+    if turned_off(kind) {
+        with(|a| a.media.iter().for_each(|t| t.enable(true)));
+        return e;
+    }
+    let ours = ffi::pooled(|| ffi::media_of(e)).is_some_and(|(key, down, repeat, flags)| with(|a| a.media_key(key, down, repeat, flags)) == Some(true));
+    if ours { NIL } else { e }
+}
+
 /// What becomes of a key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fate {
@@ -403,6 +438,12 @@ pub fn hot_key(c: Combo, down: bool) {
             a.engine.start(now, t);
         } else if down && c.1 == carbon::FN {
             a.engine.press_with_fn(now, c.0);
+        } else if let Some(k) = a.engine.cfg.knob(t).filter(|_| !a.locked) {
+            a.held_knob = down.then(|| (c.0, k, now + ffi::key_repeat().0));
+            if down {
+                a.refresh();
+                a.turn(k, false);
+            }
         } else if let Some(d) = &a.detour {
             a.key(d.meant_by(c.0), down, false);
         }
@@ -535,6 +576,13 @@ impl App {
             unsaved: vec![],
             save_at: None,
             redraw_at: None,
+            media: None,
+            media_down: vec![],
+            levels: levels::start(std::env::var_os("KEYHOP_DRY").is_some()),
+            held_knob: None,
+            // A picture that was dimmed before is dimmed again.
+            dim_at: vec![0.0],
+            sign_until: None,
             remap_at: vec![0.0],
             dry: std::env::var_os("KEYHOP_DRY").is_some(),
             show: std::env::var("KEYHOP_DRY").is_ok_and(|v| v == "show") || std::env::var_os("KEYHOP_DRY").is_none(),
@@ -588,7 +636,103 @@ impl App {
         }
     }
 
+    // --- Volume and brightness ---------------------------------------------------------------
+
+    /// Hear the keys for them only if the settings say so.
+    fn hear_media(&mut self) {
+        let want = self.engine.cfg.monitor.iter().any(|m| matches!(m.0, Trigger::Media(_)));
+        if want && self.media.is_none() {
+            self.media = Tap::new(&[ffi::SYSTEM], false, on_media);
+        } else if !want && let Some(t) = self.media.take() {
+            t.enable(false);
+            self.media_down.clear();
+        }
+    }
+
+    /// Whether this key was for Keyhop, so that macOS must not hear of it.
+    fn media_key(&mut self, key: u8, down: bool, repeat: bool, flags: u64) -> bool {
+        if !down {
+            let ours = self.media_down.contains(&key);
+            self.media_down.retain(|k| *k != key);
+            return ours;
+        }
+        let Some((k, fine)) = self.engine.cfg.knob(Trigger::Media(key)).zip(keys::media_step(flags)).filter(|_| !self.locked) else { return false };
+        if !self.media_down.contains(&key) {
+            self.media_down.push(key);
+        }
+        // Held, it would go on and off.
+        if !(repeat && k == Knob::Mute) {
+            self.turn(k, fine);
+        }
+        true
+    }
+
+    fn turn(&mut self, k: Knob, fine: bool) {
+        let (dial, turn) = levels::meaning(k, fine);
+        if self.dry {
+            eprintln!("{dial:?} {turn:?}");
+        }
+        self.level_job(dial, turn, None);
+    }
+    fn level_job(&self, dial: Dial, turn: crate::dials::Turn, reply: Option<mpsc::Sender<Reply>>) {
+        let step = self.engine.cfg.n(if dial == Dial::Volume { N::VolumeStep } else { N::BrightnessStep });
+        let _ = self.levels.send(Job::Turn { dial, turn, step, front: ffi::front_app(), pointer: ffi::pointer(), reply });
+    }
+
+    fn show_level(&mut self, o: &Outcome) {
+        if self.dry {
+            eprintln!("shows {:?} {:?}{} on display {}", o.dial, o.level, if o.muted { " muted" } else { "" }, o.display);
+        }
+        if self.show && !self.locked {
+            let sign = Sign { bright: o.dial == Dial::Brightness, level: o.level.as_ref().map(|v| *v).map_err(String::as_str), muted: o.muted };
+            self.overlay.level(&self.engine.cfg, &sign, ffi::bounds(o.display));
+            // A sentence takes longer to read than a number.
+            self.sign_until = Some((ffi::now() + if o.level.is_ok() { 1.1 } else { 2.6 }, false));
+        }
+    }
+
+    /// What is due of all this.
+    fn tick_levels(&mut self, now: f64) {
+        if let Some((key, k, at)) = self.held_knob
+            && at <= now
+        {
+            // Its release can get lost, for example when a password field appears.
+            let on = k != Knob::Mute && ffi::key_is_down(key);
+            self.held_knob = on.then(|| (key, k, now + ffi::key_repeat().1.max(0.03)));
+            if on {
+                self.turn(k, false);
+            }
+        }
+        if let Some((at, fading)) = self.sign_until
+            && at <= now
+        {
+            self.overlay.level_out(fading);
+            self.sign_until = (!fading).then_some((now + 0.3, true));
+        }
+        if self.dim_at.iter().any(|t| *t <= now) {
+            self.dim_at.retain(|t| *t > now);
+            let _ = self.levels.send(Job::Changed);
+        }
+    }
+
+    fn levels_command(&mut self, args: &[String], reply: mpsc::Sender<Reply>) {
+        self.refresh();
+        let what = args.get(1).map(String::as_str);
+        let dial = if args[0] == "volume" { Dial::Volume } else { Dial::Brightness };
+        match (args[0].as_str(), what) {
+            ("monitors", None) => drop(self.levels.send(Job::List(reply))),
+            ("monitors", Some("ask")) => drop(self.levels.send(Job::AskAgain(reply))),
+            ("monitors", Some(w)) => drop(reply.send(Err(format!("'{w}' is not ask")))),
+            (_, w) => match levels::asked(dial, w) {
+                Ok(t) => self.level_job(dial, t, Some(reply)),
+                Err(e) => drop(reply.send(Err(e))),
+            },
+        }
+        self.settle();
+    }
+
     fn lock(&mut self, on: bool) {
+        self.held_knob = None;
         self.locked = on;
         self.engine.stop();
         if self.detour.is_some() {
@@ -597,6 +741,7 @@ impl App {
         // There, Keyhop hears no keys, so it cannot make an Esc out of a short Control.
         self.remap(!on);
         self.remap_soon();
+        self.dim_soon();
         self.settle();
     }
 
@@ -624,6 +769,7 @@ impl App {
         }
         self.check_held(now);
         self.engine.tick(now);
+        self.tick_levels(now);
         if self.remap_at.iter().any(|t| *t <= now) {
             self.remap_at.retain(|t| *t > now);
             self.remap(!self.locked);
@@ -708,7 +854,9 @@ impl App {
             (now < self.alert_until).then_some(self.focus_at.max(now + 0.002))
         };
         let remap = self.remap_at.iter().copied().min_by(f64::total_cmp);
-        let next = [self.engine.next(now), watch, focus, remap, self.save_at, self.redraw_at].into_iter().flatten().min_by(f64::total_cmp);
+        let dim = self.dim_at.iter().copied().min_by(f64::total_cmp);
+        let more = [dim, self.held_knob.map(|h| h.2), self.sign_until.map(|s| s.0)];
+        let next = [self.engine.next(now), watch, focus, remap, self.save_at, self.redraw_at].into_iter().chain(more).flatten().min_by(f64::total_cmp);
         self.timer.fire_in(next.map(|t| t - now));
     }
 
@@ -718,7 +866,8 @@ impl App {
         self.asked_at.map_or_else(ffi::asks_for_password, |t| now >= t + REFUSED)
     }
     fn make_detour(&mut self) {
-        let own: Vec<u16> = self.starts().chain(&self.engine.cfg.off).filter_map(|t| t.plain()).collect();
+        let knobs = self.engine.cfg.monitor.iter().map(|m| &m.0);
+        let own: Vec<u16> = self.starts().chain(&self.engine.cfg.off).chain(knobs).filter_map(|t| t.plain()).collect();
         let stand_ins = keys::stand_ins(&self.engine.cfg.all_keys(), &own);
         // The next key may be only milliseconds away, so the helper comes last.
         self.detour = Some(Detour { stand_ins, helper: None });
@@ -758,7 +907,8 @@ impl App {
     /// unless the panel hears all keys anyway.
     fn claim(&mut self) {
         let combo = |t: &Trigger| if let Trigger::Key { code, mods } = t { Some((*code, *mods)) } else { None };
-        let mut want: Vec<Combo> = self.starts().chain(&self.engine.cfg.off).filter_map(combo).collect();
+        let knobs = self.engine.cfg.monitor.iter().map(|m| &m.0);
+        let mut want: Vec<Combo> = self.starts().chain(&self.engine.cfg.off).chain(knobs).filter_map(combo).collect();
         if self.guarded && self.engine.with_fn() && !self.engine.active() {
             want.extend(self.engine.cfg.with_fn.iter().map(|k| (k.0, carbon::FN)));
         }
@@ -837,6 +987,7 @@ impl App {
     fn reload(&mut self) {
         self.stamp = changed_at();
         self.engine.cfg = load();
+        self.hear_media();
         self.redraw();
         self.remap(!self.locked);
     }
@@ -844,6 +995,10 @@ impl App {
     /// It takes a moment until a new keyboard can be told anything, and longer over Bluetooth.
     fn remap_soon(&mut self) {
         self.remap_at = [0.2, 1.0, 4.0].map(|s| ffi::now() + s).into();
+    }
+
+    fn dim_soon(&mut self) {
+        self.dim_at = [0.1, 1.5, 5.0].map(|s| ffi::now() + s).into();
     }
 
     /// `there`: whether Keyhop can do its part of it.
@@ -860,6 +1015,8 @@ impl App {
         self.engine.set_screens(s.iter().map(|x| x.0).collect());
         self.overlay = Overlay::new(&self.engine.cfg, &s);
         self.frames = Frames::new(frame);
+        self.dim_soon();
+        self.sign_until = None;
     }
 
     /// A setting changes now, and in the file once it has stayed the same for a moment.
@@ -911,7 +1068,7 @@ impl App {
                 let v = self.engine.view();
                 let yes = |b: bool| if b { "on" } else { "off" };
                 return Ok(format!(
-                    "grid {}, hints {}, free mode {}, password field guard {}, listening to {}, {} hot keys, {} display(s)",
+                    "grid {}, hints {}, free mode {}, password field guard {}, listening to {}{}, {} hot keys, {} display(s)",
                     yes(v.grid.is_some()),
                     yes(v.hints.is_some()),
                     yes(v.free),
@@ -923,6 +1080,7 @@ impl App {
                     } else {
                         "modifiers only"
                     },
+                    if self.media.is_some() { " and the keys for volume and brightness" } else { "" },
                     self.hot.len(),
                     self.engine.screens().len()
                 ));

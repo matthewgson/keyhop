@@ -99,7 +99,31 @@ run unlock 60 +f13 20 -f13 60 >/dev/null
 expect "unlocking it brings Keyhop back" "$(is 'free mode on')" = 1
 sleep 1.3
 expect "free mode ends by itself" "$(is 'free mode off')" = 1
-expect "asleep, only modifiers are heard" "$(is 'listening to modifiers only, 3 hot keys')" = 1
+expect "asleep, only modifiers are heard" "$(is 'listening to modifiers only and the keys for volume and brightness, 4 hot keys')" = 1
+# Volume and brightness. Nothing is really set. Only press keys here that config/sandbox.toml gives to Keyhop: any other goes on
+# to macOS, and to other programs that send commands to monitors.
+sets() { grep -cE "$1" "$dir/log" || true; }
+for g in "" guard; do
+  where=${g:+ in a password field}
+  run $g +brightness-down 40 -brightness-down 150 +brightness-up 40 -brightness-up 150 >/dev/null
+  expect "brightness goes down and up$where" "$(sets '^Brightness Steps { n: -1, fine: false }')$(sets '^Brightness Steps { n: 1, fine: false }')$(sets '^shows Brightness Ok')" = 112
+  run $g +brightness-down 30 =brightness-down 30 =brightness-down 30 =brightness-down 30 -brightness-down 200 >/dev/null
+  expect "a held key goes on$where" "$(sets '^Brightness Steps')" = 4
+  run $g +mute 30 =mute 30 =mute 30 -mute 150 >/dev/null
+  expect "but not for mute$where" "$(sets '^Volume Mute')" = 1
+  run $g +fine-brightness-up 30 -fine-brightness-up 150 +unused 30 -unused 100 >/dev/null
+  expect "small steps, and nothing for a key that is not in the settings$where" "$(sets '^Brightness Steps { n: 1, fine: true }')$(sets '^(Brightness|Volume)')" = 11
+  run $g +cmd-f17 1200 -cmd-f17 100 >/dev/null; n=$(sets '^Brightness Steps { n: 1')
+  expect "a shortcut repeats while it is held$where" "$n" -ge 4
+  sleep 0.4; expect "and no longer$where" "$(sets '^Brightness Steps { n: 1')" = "$n"
+done
+run +f13 20 -f13 60 +f16 60 +brightness-down 30 -brightness-down 60 -f16 40 +f18 -f18 >/dev/null
+expect "it works in free mode, too" "$(sets '^Brightness Steps')$(is 'free mode off')" = 11
+run lock 80 +cmd-f17 30 -cmd-f17 60 unlock 60 >/dev/null
+expect "not on the lock screen" "$(sets '^Brightness Steps')" = 0
+b=$($bin brightness); $bin brightness 40 >/dev/null; expect "the command line sets brightness" "$($bin brightness)" = 40
+$bin brightness up >/dev/null; expect "a step goes to the next place" "$($bin brightness)" = 44
+expect "and refuses nonsense" "$($bin brightness loud 2>&1 || true)" = "'loud' is not up, down or a number from 0 to 100"
 cpu() { ps -o cputime= -p $pid | awk -F'[:.]' '{print ($1*60+$2)*100+$3}'; }
 before=$(cpu); sleep 3
 expect "asleep, it uses no processor time (hundredths of a second in 3 s)" $(($(cpu) - before)) -le 1
