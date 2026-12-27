@@ -53,6 +53,40 @@ pub fn usage(name: &str) -> Option<u64> {
     letter().or_else(digit).or_else(function).or_else(modifier).or_else(rest).map(|u| KEYBOARD | u)
 }
 
+/// Keys that type nothing, by their numbers for keyboards and for the Mac. In password fields, hot keys work with
+/// them alone, or with Shift or Option. F11, F14 and F15 do something in macOS, and F20 does not come.
+const SILENT: [(u64, u16); 31] = [
+    (0x6c, 64), (0x6d, 79), (0x6e, 80), (0x68, 105), (0x6b, 106), (0x3a, 122), (0x3b, 120), (0x3c, 99), (0x3d, 118), (0x3e, 96), (0x3f, 97),
+    (0x40, 98), (0x41, 100), (0x42, 101), (0x43, 109), (0x45, 111), (0x4a, 115), (0x4b, 116), (0x4c, 117), (0x4d, 119), (0x4e, 121),
+    (0x49, 114), (0x58, 76), (0x85, 95), (0x87, 94), (0x89, 93), (0x65, 110), (0x50, 123), (0x4f, 124), (0x51, 125), (0x52, 126),
+];
+/// Enter, Tab, Space, Backspace and Esc: they type something or act, but come as hot keys as well.
+const COMING: [u16; 5] = [36, 48, 49, 51, 53];
+
+/// Whether hot keys do not get this key in a password field.
+pub fn types(code: u16) -> bool {
+    code <= 50 && !COMING.contains(&code)
+}
+
+/// A silent key in place of each of `wanted` that types. Not one that means something itself (`taken`).
+pub fn stand_ins(wanted: &[u16], taken: &[u16]) -> Vec<(u16, u16)> {
+    let mut typing: Vec<u16> = vec![];
+    wanted.iter().filter(|c| types(**c)).for_each(|c| if !typing.contains(c) { typing.push(*c) });
+    typing.into_iter().zip(SILENT.iter().map(|s| s.1).filter(|c| !wanted.contains(c) && !taken.contains(c))).collect()
+}
+
+/// All keys that come as hot keys in password fields.
+pub fn coming() -> impl Iterator<Item = u16> {
+    COMING.into_iter().chain(SILENT.iter().map(|s| s.1))
+}
+
+/// Every key that types, as keyboards call it, and what it is with these stand-ins: nothing at all without one.
+pub fn silenced(stand_ins: &[(u16, u16)]) -> Vec<(u64, u64)> {
+    let silent = |c: u16| SILENT.iter().find(|s| s.1 == c).map(|s| 7 << 32 | s.0);
+    let to = |c: u16| stand_ins.iter().find(|s| s.0 == c).and_then(|s| silent(s.1)).unwrap_or(7 << 32);
+    (0..=50).filter(|c| types(*c)).filter_map(|c| Some((usage(name_of(c))?, to(c)))).collect()
+}
+
 /// The flags that macOS itself puts on some keys: arrows, F-keys and the like. Hot keys do not match without them.
 pub fn own_flags(code: u16) -> u64 {
     match code {
@@ -224,6 +258,26 @@ pub fn row(text: &str) -> Result<Vec<(char, u16)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_keys_stand_in_for_those_that_type() {
+        let c = |n| code(n).unwrap();
+        // Every key of the settings that types gets one of its own, and none that means something already.
+        let mut all = crate::config::parse("").0.all_keys();
+        all.push(c("right"));
+        let s = stand_ins(&all, &[c("f5")]);
+        let typing: std::collections::HashSet<u16> = all.iter().copied().filter(|c| types(*c)).collect();
+        assert_eq!((typing.len(), s.len()), (30, 29), "29 of the 31 were free");
+        let s = stand_ins(&all[..all.len() - 1], &[]);
+        assert_eq!(s.len(), 30);
+        assert!(s.iter().all(|(a, b)| types(*a) && !types(*b) && coming().any(|k| k == *b)));
+        assert_eq!(s.iter().map(|x| x.1).collect::<std::collections::HashSet<_>>().len(), 30);
+        // The rest types nothing either. Space, Esc and the like stay.
+        let m = silenced(&s[..1]);
+        assert_eq!(m.iter().filter(|p| p.1 == 7 << 32).count(), m.len() - 1);
+        assert!(m.iter().any(|p| p.0 == usage("1").unwrap()) && !m.iter().any(|p| p.0 == usage("space").unwrap() || p.0 == usage("esc").unwrap()));
+        assert_eq!(SILENT.iter().filter(|(u, c)| !name_of(*c).is_empty() && usage(name_of(*c)) != Some(7 << 32 | u)).count(), 0);
+    }
 
     #[test]
     fn reads_triggers() {

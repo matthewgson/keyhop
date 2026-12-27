@@ -197,6 +197,10 @@ impl Engine {
     pub fn holding(&self) -> bool {
         self.active() || self.eaten.iter().any(|e| e.seen)
     }
+    /// A key that it took is down.
+    pub fn has_key(&self) -> bool {
+        !self.eaten.is_empty()
+    }
     pub fn wants_keys(&self) -> bool {
         self.active() || !self.eaten.is_empty() || !self.swapped.is_empty() || self.with_fn()
     }

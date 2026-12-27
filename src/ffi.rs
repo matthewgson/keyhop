@@ -71,6 +71,7 @@ unsafe extern "C" {
     fn CGEventGetLocation(e: Id) -> Point;
     fn CGEventSourceCreate(state: i32) -> Id;
     fn CGEventSourceSetLocalEventsSuppressionInterval(src: Id, secs: f64);
+    fn CGEventSourceButtonState(s: i32, button: u32) -> bool;
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceCounterForEventType(state: i32, kind: u32) -> u32;
     fn CGEventCreateKeyboardEvent(src: Id, key: u16, down: bool) -> Id;
@@ -379,6 +380,12 @@ pub fn front_app() -> i32 {
     let w = msg!(Id; class(c"NSWorkspace"), c"sharedWorkspace");
     msg!(i32; msg!(Id; w, c"frontmostApplication"), c"processIdentifier")
 }
+/// Whether that is macOS asking for a password: for an administrator, or for the keychain.
+pub fn asks_for_password() -> bool {
+    let w = msg!(Id; class(c"NSWorkspace"), c"sharedWorkspace");
+    let id = msg!(Id; msg!(Id; w, c"frontmostApplication"), c"bundleIdentifier");
+    !id.is_null() && text(id).is_some_and(|t| t == "com.apple.SecurityAgent")
+}
 
 /// Whether Keyhop may use Accessibility; `ask` shows the system prompt.
 pub fn trusted(ask: bool) -> bool {
@@ -441,11 +448,15 @@ pub fn guarded() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
+pub fn button_is_down(b: u32) -> bool {
+    unsafe { CGEventSourceButtonState(1, b) }
+}
 pub fn key_is_down(code: u16) -> bool {
     unsafe { CGEventSourceKeyState(1, code) }
 }
 
 /// Counts keys, clicks and scrolling since login. It says how many there were, not which.
+/// Late while `guarded`: macOS brings these counters up to date only every half second then.
 pub fn happenings() -> u64 {
     [KEY_DOWN, 1, 3, 25, 22].iter().map(|k| u64::from(unsafe { CGEventSourceCounterForEventType(1, *k) })).sum()
 }

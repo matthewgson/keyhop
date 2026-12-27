@@ -96,7 +96,7 @@ macOS itself does the changing, before any app sees the key, so it costs nothing
 
 ## Password fields and prompts
 
-In a password field, macOS gives the keys only to the app that has the keyboard. So while the grid, hints or free mode are on, Keyhop takes the keyboard itself, with an invisible panel. The app stays in front, and its field has the keyboard again as soon as you are done.
+In a password field, macOS gives the keys only to the app that has the keyboard. So while the grid, hints or free mode are on, Keyhop takes the keyboard itself, with an invisible panel. The app stays in front, and its field has the keyboard again as soon as you are done. macOS's own password boxes, such as the one with *Always Allow*, no longer give the keyboard away once you have typed in them. So there, for as long as Keyhop is on, your letters become keys that type nothing, and it hears those. They are letters again as soon as you are done, even if Keyhop were to crash.
 
 - While something is on, what you type goes to Keyhop, not into the password. To type the password, leave free mode first.
 - After a click, the field has the keyboard for 10 to 20 milliseconds, because the click needs it. A key pressed in just that moment gets into the field.

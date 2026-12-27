@@ -50,6 +50,13 @@ fn main() {
             remap::list(&config::load().0);
             0
         }
+        // Not for people: started during a detour, to end it if Keyhop is killed. See `Detour`.
+        Some("restore-keys") => {
+            if !matches!(std::io::Read::read(&mut std::io::stdin(), &mut [0]), Ok(1)) {
+                remap::restore();
+            }
+            0
+        }
         Some("keys") => change_keys(args.get(1).map(String::as_str)),
         Some("targets") => measure(args.get(1)),
         Some("draw") => draw(&args[1..]),
@@ -97,7 +104,7 @@ fn change_keys(what: Option<&str>) -> i32 {
         return 1;
     }
     if ipc::send(&["reload".into()]).is_none() && what == Some("on") {
-        remap::apply(&config::load().0, false);
+        remap::apply(&config::load().0, false, None);
         println!("Keyhop is not running. Until it is, only the changes of `without-keyhop` are there.");
     }
     0

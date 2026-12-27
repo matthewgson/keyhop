@@ -232,6 +232,11 @@ impl Config {
     pub fn grid_key(&self, code: u16) -> Option<GridAct> {
         self.grid.iter().find(|(t, _)| t.plain() == Some(code)).map(|(_, a)| *a)
     }
+    /// Every key that means something in the grid, in hints or in free mode.
+    pub fn all_keys(&self) -> Vec<u16> {
+        let rows = self.levels.iter().flat_map(|l| &l.keys).chain(&self.hint_keys).map(|k| k.1);
+        rows.chain(self.free.iter().map(|f| f.0)).chain(self.grid.iter().filter_map(|g| g.0.plain())).collect()
+    }
     pub fn starts(&self, t: Trigger) -> Option<Start> {
         self.start.iter().find(|(x, _)| *x == t).map(|(_, a)| *a)
     }

@@ -45,6 +45,7 @@ unsafe extern "C" {
 }
 
 type Map = Vec<(u64, u64)>;
+type Keyboards = Vec<(Cf, String)>;
 
 const FROM: &str = "HIDKeyboardModifierMappingSrc";
 const TO: &str = "HIDKeyboardModifierMappingDst";
@@ -52,16 +53,22 @@ const TO: &str = "HIDKeyboardModifierMappingDst";
 thread_local! {
     /// The keyboards that were told something, by their number in the system.
     static TOLD: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
+    /// All of them by name, as `apply` last found them, because finding them takes 15 ms. Last comes what they were
+    /// found with: they do not keep it themselves, and crash without it.
+    static FOUND: RefCell<(Keyboards, Option<Cf>)> = const { RefCell::new((vec![], None)) };
 }
 
-fn each(mut f: impl FnMut(Id, i64, &str)) {
+/// Returns what has to stay for as long as one of them is used.
+fn each(mut f: impl FnMut(Id, i64, &str)) -> Option<Cf> {
     unsafe {
-        let Some(client) = Cf::own(IOHIDEventSystemClientCreateSimpleClient(NIL)) else { return };
-        let Some(all) = Cf::own(IOHIDEventSystemClientCopyServices(client.id())) else { return };
+        let client = Cf::own(IOHIDEventSystemClientCreateSimpleClient(NIL))?;
+        let all = Cf::own(IOHIDEventSystemClientCopyServices(client.id()))?;
         for s in ffi::items(all.id()).filter(|s| IOHIDServiceClientConformsTo(*s, 1, 6) != 0) {
             let product = Cf::own(IOHIDServiceClientCopyProperty(s, name!("Product"))).and_then(|p| ffi::text(p.id())).unwrap_or_default();
             f(s, ffi::number(IOHIDServiceClientGetRegistryID(s)), product.trim());
         }
+        drop(all);
+        Some(client)
     }
 }
 
@@ -112,30 +119,60 @@ fn wanted(cfg: &Config, name: &str, there: bool) -> Map {
     map
 }
 
+/// The same while the grid and the like are on in a place that keeps the keyboard to itself.
+fn detoured(mut map: Map, stand_ins: &[(u16, u16)]) -> Map {
+    let all = keys::silenced(stand_ins);
+    let via = |u: u64| all.iter().find(|a| a.0 == u).map(|a| a.1);
+    map.iter_mut().for_each(|p| p.1 = via(p.1).unwrap_or(p.1));
+    let rest: Map = all.iter().filter(|a| !map.iter().any(|p| p.0 == a.0)).copied().collect();
+    map.extend(rest);
+    map
+}
+
 /// Keys that System Settings changes before `ours` can.
 fn in_the_way(system: &Map, ours: &Map) -> Map {
     system.iter().filter(|(from, to)| from != to && ours.iter().any(|o| o.0 == *from)).copied().collect()
 }
 
+/// For the helper of a Keyhop that was killed during a detour: letters have to be letters again.
+pub fn restore() {
+    let cfg = config::load().0;
+    each(|s, _, name| if !name.starts_with("Karabiner") { tell(s, &wanted(&cfg, name, false)) });
+}
+
+/// The same as `apply` in a hurry: somebody is about to press the next key.
+pub fn detour(cfg: &Config, stand_ins: Option<&[(u16, u16)]>) {
+    FOUND.with_borrow(|found| {
+        for (s, name) in &found.0 {
+            let map = wanted(cfg, name, true);
+            tell(s.id(), &if let Some(d) = stand_ins { detoured(map, d) } else { map });
+        }
+    });
+}
+
 /// Tell every keyboard what `cfg` says, unless it knows. Returns whether Karabiner is running.
-pub fn apply(cfg: &Config, there: bool) -> bool {
+pub fn apply(cfg: &Config, there: bool, detour: Option<&[(u16, u16)]>) -> bool {
     let mut karabiner = false;
     TOLD.with(|known| {
         let mut known = known.borrow_mut();
         let mut here = vec![];
-        each(|s, id, name| {
+        let mut found = vec![];
+        let client = each(|s, id, name| {
             if name.starts_with("Karabiner") {
                 karabiner = true;
                 return;
             }
             here.push(id);
+            found.push((Cf::keep(s), name.to_string()));
             let map = wanted(cfg, name, there);
+            let map = if let Some(d) = detour { detoured(map, d) } else { map };
             // Only what is new: being told something makes a keyboard let go of its keys.
             if (known.contains(&id) || !map.is_empty()) && !same(&told(s), &map) {
                 tell(s, &map);
                 known.insert(id);
             }
         });
+        FOUND.set((found.into_iter().filter_map(|(s, n)| Some((s?, n))).collect(), client));
         known.retain(|id| here.contains(id));
     });
     karabiner
@@ -308,6 +345,16 @@ mod tests {
     use crate::keys::usage;
 
     #[test]
+    fn a_detour_goes_by_what_a_key_is_and_not_where() {
+        let k = |n| usage(n).unwrap();
+        let code = |n| keys::code(n).unwrap();
+        let map = detoured(vec![(k("caps-lock"), k("left-ctrl")), (k("a"), k("b")), (k("b"), k("a")), (k("f1"), k("a"))], &[(code("a"), code("f6"))]);
+        let to = |n| map.iter().filter(|p| p.0 == k(n)).map(|p| p.1).collect::<Vec<_>>();
+        assert_eq!((to("caps-lock"), to("b"), to("f1")), (vec![k("left-ctrl")], vec![k("f6")], vec![k("f6")]));
+        assert_eq!((to("a"), to("c"), to("space")), (vec![7 << 32], vec![7 << 32], vec![]));
+    }
+
+    #[test]
     fn one_keyboard_can_differ_and_system_settings_can_be_in_the_way() {
         let k = |n| usage(n).unwrap();
         let cfg = config::parse("[keys]\nchange = { caps-lock = 'left-ctrl', esc = 'f13' }\nwithout-keyhop = { caps-lock = 'esc', right-cmd = 'right-opt' }\n[keys.only]\nOther = { esc = '`' }").0;
@@ -352,9 +399,9 @@ mod tests {
         let mut karabiner = false;
         each(|_, _, name| karabiner |= name.starts_with("Karabiner"));
         assert!(karabiner, "not without Karabiner");
-        assert!(apply(&cfg, true));
+        assert!(apply(&cfg, true, None));
         let n = all(&|name, map| same(&wanted(&cfg, name, true), &map));
-        assert!(apply(&cfg, false));
+        assert!(apply(&cfg, false, None));
         assert_eq!(all(&|name, map| same(&wanted(&cfg, name, false), &map)), n);
         clear();
         assert!(all(&|_, map| map.is_empty()) == n && n > 0);

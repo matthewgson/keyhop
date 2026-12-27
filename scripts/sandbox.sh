@@ -66,6 +66,10 @@ for g in "" guard; do
   expect "Fn makes one key another$where" "$(clicks)$(releases)" = 11
   sleep 0.45
 done
+# Right after typing a password. macOS counts its keys late, so the last one can seem to come during the tap.
+taps=(); for i in $(seq 20); do taps+=(+f16 20 -f16 60 +right-ctrl 60 -right-ctrl $((100 + i * 7))); done
+run guard "${taps[@]}" >/dev/null
+expect "twenty taps right after a key, in a password field" "$(grep -c '^Key { code: 79' "$dir/log")" = 20
 # Letters. Hot keys do not get them in a password field, and neither do taps.
 run guard +f13 20 -f13 60 has +l 250 =l =l =l -l 100 50 +f18 -f18 >/dev/null
 expect "letters move the pointer in a password field" "$(moves)" -ge 15

@@ -11,12 +11,15 @@ use crate::focus::Focus;
 use crate::geom::{Point, Rect, pt};
 use crate::hotkeys::{Combo, HotKeys};
 use crate::ipc::{self, Reply};
-use crate::keys::{Mods, Trigger, carbon, is_function_key, own_flags};
+use crate::keys::{self, Mods, Trigger, carbon, is_function_key, own_flags};
 use crate::overlay::Overlay;
 use crate::remap;
 use crate::settings::Panel;
 use crate::targets;
 use std::cell::RefCell;
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, SystemTime};
 
@@ -51,6 +54,41 @@ fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 /// even without any: the app hears of the click first and of the lost keyboard second.
 const GAP: f64 = 0.004;
 
+/// Taking the keyboard needs 10 ms. After this long, macOS has refused, and Keyhop makes a `Detour`. In macOS's own
+/// password boxes it does so without asking: the next key may come 50 ms after the tap.
+const REFUSED: f64 = 0.02;
+
+/// Once something has been typed into one of macOS's own password boxes, nobody else gets the keyboard. Hot keys still
+/// come, but not from letters. So as long as Keyhop is on there, the keyboards send others in their place, which
+/// also type nothing.
+struct Detour {
+    /// Each key that means something and types, and the one sent for it.
+    stand_ins: Vec<(u16, u16)>,
+    /// Puts the keys back if Keyhop is killed meanwhile.
+    helper: Option<Child>,
+}
+
+impl Detour {
+    fn guard(&mut self) {
+        // In a group of its own, or launchd would end it together with Keyhop.
+        let start = |exe| Command::new(exe).arg("restore-keys").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn();
+        self.helper = std::env::current_exe().and_then(start).map_err(|e| eprintln!("keyhop: no helper: {e}")).ok();
+    }
+    fn sent_for(&self, code: u16) -> u16 {
+        self.stand_ins.iter().find(|s| s.0 == code).map_or(code, |s| s.1)
+    }
+    fn meant_by(&self, code: u16) -> u16 {
+        self.stand_ins.iter().find(|s| s.1 == code).map_or(code, |s| s.0)
+    }
+    /// Only after the keys are themselves again.
+    fn over(mut self) {
+        if let Some(mut h) = self.helper.take() {
+            let _ = h.stdin.take().map(|mut i| i.write_all(b"."));
+            std::thread::spawn(move || h.wait());
+        }
+    }
+}
+
 struct App {
     engine: Engine,
     overlay: Overlay,
@@ -67,11 +105,19 @@ struct App {
     focus_at: f64,
     /// Until then, look often whether the password field is guarded again.
     alert_until: f64,
+    /// Since when Keyhop has been waiting for the keyboard.
+    asked_at: Option<f64>,
+    detour: Option<Detour>,
     guarded: bool,
     /// The lock screen is on.
     locked: bool,
     /// Keys that were down already when a possible tap of a modifier began.
     down_before: u128,
+    /// When the keyboard was last seen guarded.
+    guarded_at: f64,
+    /// What `ffi::happenings` said last, and how often it had grown while it could be trusted.
+    happened: u64,
+    others: u64,
     /// Where the last mouse event put the pointer.
     last: Point,
     /// Keeps macOS from slowing Keyhop's timers while something is on.
@@ -240,6 +286,9 @@ fn stop() {
         a.focus.give_back();
         a.save();
         a.remap(false);
+        if let Some(d) = a.detour.take() {
+            d.over();
+        }
     });
     std::process::exit(0);
 }
@@ -280,12 +329,12 @@ extern "C" fn on_modifier(_: Id, kind: u32, e: Id, _: Id) -> Id {
             a.refresh();
         }
         a.look();
-        let others = ffi::happenings();
+        let others = a.others();
         if a.dry {
             eprintln!("modifier {code} {} others {others}", if all.has(key) { "down" } else { "up" });
         }
         a.engine.modifier(ffi::now(), key, all.has(key), all, others);
-        if a.guarded && a.engine.listening_for_tap() {
+        if a.engine.listening_for_tap() {
             a.down_before = keys_down();
         }
         a.settle();
@@ -343,7 +392,8 @@ extern "C" fn on_own_key(_: Id, e: Id) -> Id {
     if ours == Some(true) { NIL } else { e }
 }
 
-/// A hot key went down or up: a key from `[start]`, one that does nothing, or one with Fn in a password field.
+/// A hot key went down or up: a key from `[start]`, one that does nothing, one with Fn in a password field, or
+/// any key during a `Detour`.
 pub fn hot_key(c: Combo, down: bool) {
     with(|a| {
         a.look();
@@ -353,6 +403,8 @@ pub fn hot_key(c: Combo, down: bool) {
             a.engine.start(now, t);
         } else if down && c.1 == carbon::FN {
             a.engine.press_with_fn(now, c.0);
+        } else if let Some(d) = &a.detour {
+            a.key(d.meant_by(c.0), down, false);
         }
         a.settle();
     });
@@ -424,9 +476,10 @@ pub fn open_file() {
     let _ = std::process::Command::new("/usr/bin/open").arg("-t").arg(config::path()).spawn();
 }
 
-/// Which keys are down, modifiers left out.
+/// Which keys are down, with the mouse buttons in place of the modifiers.
 fn keys_down() -> u128 {
-    (0..128u16).filter(|c| !(54..=63).contains(c) && ffi::key_is_down(*c)).fold(0, |m, c| m | 1 << c)
+    let keys = (0..128u16).filter(|c| !(54..=63).contains(c) && ffi::key_is_down(*c)).fold(0, |m, c| m | 1 << c);
+    (0..3).filter(|b| ffi::button_is_down(*b)).fold(keys, |m, b| m | 1 << (54 + b))
 }
 
 /// The displays as the engine orders them, each with its pixels per point.
@@ -467,9 +520,14 @@ impl App {
             focus: Focus::new(on_own_key),
             focus_at: 0.0,
             alert_until: 0.0,
+            asked_at: None,
+            detour: None,
             guarded: false,
             locked: false,
             down_before: 0,
+            guarded_at: f64::MIN,
+            happened: 0,
+            others: 0,
             last: ffi::pointer(),
             busy: None,
             stamp,
@@ -493,12 +551,49 @@ impl App {
                 eprintln!("guarded {g}");
             }
         }
+        if g {
+            self.guarded_at = ffi::now();
+        }
         self.engine.guarded(g);
+    }
+
+    /// Whether macOS may still be telling old news about keys (see `happenings`). Which ones are down it
+    /// always tells at once.
+    fn late(&self) -> bool {
+        ffi::now() - self.guarded_at < 0.6
+    }
+
+    /// A number that is the same as before if no other key, click or scrolling came in between. While that
+    /// news is late, the last letter of a password would seem to come during the tap after it, so then
+    /// `another_key` finds out.
+    fn others(&mut self) -> u64 {
+        let h = ffi::happenings();
+        if self.late() {
+            self.another_key();
+        } else if h != self.happened {
+            self.others += 1;
+        }
+        self.happened = h;
+        self.others
+    }
+
+    /// A key or button that went down after the modifier makes it a shortcut, not a tap.
+    fn another_key(&mut self) {
+        let new = if self.engine.listening_for_tap() { keys_down() & !self.down_before } else { 0 };
+        if new != 0 {
+            if self.dry {
+                eprintln!("no tap: key {} is down, too", new.trailing_zeros());
+            }
+            self.engine.not_a_tap();
+        }
     }
 
     fn lock(&mut self, on: bool) {
         self.locked = on;
         self.engine.stop();
+        if self.detour.is_some() {
+            self.end_detour();
+        }
         // There, Keyhop hears no keys, so it cannot make an Esc out of a short Control.
         self.remap(!on);
         self.remap_soon();
@@ -510,9 +605,9 @@ impl App {
         let now = ffi::now();
         let swapped = self.engine.swap(now, code, down, repeat);
         let kept = self.engine.key(now, swapped.unwrap_or(code), down, repeat);
-        if self.focus.has() {
+        if self.focus.has() || self.detour.is_some() {
             // From here on, a release that gets lost will be noticed.
-            self.engine.check_held(now, ffi::key_is_down);
+            self.check_held(now);
         }
         let fate = if kept { Fate::Keep } else { swapped.map_or(Fate::Pass, Fate::Become) };
         if self.dry {
@@ -524,10 +619,10 @@ impl App {
 
     fn tick(&mut self, now: f64) {
         self.look();
-        if self.guarded && self.engine.listening_for_tap() && keys_down() & !self.down_before != 0 {
-            self.engine.not_a_tap();
+        if self.late() {
+            self.another_key();
         }
-        self.engine.check_held(now, ffi::key_is_down);
+        self.check_held(now);
         self.engine.tick(now);
         if self.remap_at.iter().any(|t| *t <= now) {
             self.remap_at.retain(|t| *t > now);
@@ -553,22 +648,37 @@ impl App {
             self.make_way(now);
         }
         let mut has = self.focus.has();
+        if has || !self.guarded {
+            self.asked_at = None;
+        }
+        // Not while a key is down: it would go on as a letter.
+        if self.detour.is_some() && !(self.engine.holding() && (self.guarded || self.engine.has_key())) {
+            self.end_detour();
+        }
         // Not a moment longer than needed: somebody may want to type the password now.
         if !wanted || has && !self.engine.holding() {
             if has && self.dry {
                 eprintln!("gives it back");
             }
             self.focus.give_back();
+            self.asked_at = None;
             has = false;
+        } else if self.detour.is_some() {
+            // The keys come another way.
+        } else if !has && !self.dry && self.guarded && self.engine.holding() && self.no_use(now) {
+            self.focus.give_back();
+            self.asked_at = None;
+            self.make_detour();
         } else if !has && self.guarded && self.engine.holding() && now >= self.focus_at {
             self.focus.take();
+            self.asked_at.get_or_insert(now);
             has = true;
             if self.dry {
                 eprintln!("has the keyboard");
             }
         }
         // Keys that the tap took would never get to the panel, nor count as down for macOS.
-        if self.listening != (wanted && !has) {
+        if self.listening != (wanted && !has && self.detour.is_none()) {
             self.listening = !self.listening;
             self.taps.iter().for_each(|t| t.1.enable(self.listening));
         }
@@ -587,8 +697,10 @@ impl App {
             }
         }
         self.frames.run(self.engine.moving());
-        let watch = (self.guarded && self.engine.listening_for_tap()).then_some(now + 0.008);
-        let focus = if has || !self.engine.holding() {
+        let watch = (self.late() && self.engine.listening_for_tap()).then_some(now + 0.008);
+        let focus = if self.asked_at.is_some() {
+            self.asked_at.map(|t| (t + REFUSED).max(now + 0.005))
+        } else if has || self.detour.is_some() || !self.engine.holding() {
             None
         } else if self.guarded {
             Some(self.focus_at)
@@ -601,7 +713,36 @@ impl App {
     }
 
     /// Hand back the keyboard for a click: a window without it takes the first one only as a request for it.
+    /// Whether macOS does not give up the keyboard here.
+    fn no_use(&self, now: f64) -> bool {
+        self.asked_at.map_or_else(ffi::asks_for_password, |t| now >= t + REFUSED)
+    }
+    fn make_detour(&mut self) {
+        let own: Vec<u16> = self.starts().chain(&self.engine.cfg.off).filter_map(|t| t.plain()).collect();
+        let stand_ins = keys::stand_ins(&self.engine.cfg.all_keys(), &own);
+        // The next key may be only milliseconds away, so the helper comes last.
+        self.detour = Some(Detour { stand_ins, helper: None });
+        self.claim();
+        self.switch_keys();
+        self.detour.iter_mut().for_each(Detour::guard);
+    }
+    fn end_detour(&mut self) {
+        let d = self.detour.take();
+        self.switch_keys();
+        if let Some(d) = d {
+            d.over();
+        }
+    }
+    fn switch_keys(&self) {
+        remap::detour(&self.engine.cfg, self.detour.as_ref().map(|d| &d.stand_ins[..]));
+    }
+    fn check_held(&mut self, now: f64) {
+        let d = &self.detour;
+        self.engine.check_held(now, |c| ffi::key_is_down(d.as_ref().map_or(c, |d| d.sent_for(c))));
+    }
+
     fn make_way(&mut self, now: f64) {
+        self.asked_at = None;
         if self.focus.give_back() {
             self.alert_until = now + 0.15;
         }
@@ -620,6 +761,12 @@ impl App {
         let mut want: Vec<Combo> = self.starts().chain(&self.engine.cfg.off).filter_map(combo).collect();
         if self.guarded && self.engine.with_fn() && !self.engine.active() {
             want.extend(self.engine.cfg.with_fn.iter().map(|k| (k.0, carbon::FN)));
+        }
+        if self.detour.is_some() {
+            // Shift and Option mean something in the grid and in hints.
+            want.extend(keys::coming().flat_map(|k| [0, carbon::SHIFT, carbon::OPT].map(|m| (k, m))));
+            want.sort_unstable();
+            want.dedup();
         }
         if want != self.held {
             self.hot.set(&want);
@@ -703,7 +850,7 @@ impl App {
     fn remap(&mut self, there: bool) {
         // The sandbox runs beside the real thing and must not change anybody's keys.
         if !self.dry {
-            self.engine.spare = remap::apply(&self.engine.cfg, there);
+            self.engine.spare = remap::apply(&self.engine.cfg, there, self.detour.as_ref().map(|d| &d.stand_ins[..]));
         }
     }
 
@@ -769,7 +916,13 @@ impl App {
                     yes(v.hints.is_some()),
                     yes(v.free),
                     yes(self.guarded),
-                    if self.listening { "keys" } else { "modifiers only" },
+                    if self.listening {
+                        "keys"
+                    } else if self.detour.is_some() {
+                        "stand-ins"
+                    } else {
+                        "modifiers only"
+                    },
                     self.hot.len(),
                     self.engine.screens().len()
                 ));
