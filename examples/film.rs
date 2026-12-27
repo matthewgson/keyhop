@@ -282,6 +282,8 @@ struct Cap {
     up: Option<f64>,
 }
 
+type Camera = (Point, f64);
+
 struct Film {
     cfg: Config,
     e: Engine,
@@ -294,9 +296,9 @@ struct Film {
     was_free: bool,
     caps: Vec<Cap>,
     words: (String, String),
-    /// Where the camera is and how close, and where it is going.
-    camera: (Point, f64),
-    going: Option<(f64, f64, (Point, f64), (Point, f64))>,
+    /// Where the camera is and how close, and where it is going: since when, for how long, from and to.
+    camera: Camera,
+    going: Option<(f64, f64, Camera, Camera)>,
     board: Board,
     labels: Labels,
     asked: Option<(f64, u32)>,
@@ -850,7 +852,6 @@ fn save(path: &Path, pixels: &mut [u8]) {
 }
 
 #[link(name = "CoreText", kind = "framework")]
-#[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGColorSpaceCreateDeviceRGB() -> Id;
     fn CGBitmapContextCreate(data: *mut u8, w: usize, h: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
