@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release Keyhop X.Y.Z: GitHub release, Homebrew formula and a signed Apple-silicon bottle.
-#   scripts/release.sh 0.1.1
+#   scripts/release.sh 0.1.1      again with the same version: go on with Homebrew where it stopped
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,11 +8,11 @@ V=${1:-}
 die() { echo "release: $*" >&2; exit 1; }
 [[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: scripts/release.sh X.Y.Z"
 [ -z "$(git status --porcelain)" ] || die "commit or stash your changes first"
-git rev-parse -q --verify "refs/tags/v$V" >/dev/null && die "tag v$V already exists"
 for tool in gh jq; do command -v $tool >/dev/null || die "needs $tool"; done
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 REPO=matthewgson/keyhop TAP_REPO=matthewgson/homebrew-tap FORMULA=matthewgson/tap/keyhop
 
+if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then echo "==> 1/4 v$V is on GitHub already"; else
 echo "==> 1/4 Version $V: test, commit, tag, GitHub release"
 perl -pi -e "s/^version = \".*\"/version = \"$V\"/ && \$n++ unless \$n" Cargo.toml
 grep -q "^version = \"$V\"" Cargo.toml || die "could not set the version in Cargo.toml"
@@ -21,6 +21,11 @@ cargo test -q
 git tag -a "v$V" -m "Keyhop $V"
 git push -q origin HEAD "v$V"
 gh release create "v$V" -R "$REPO" --title "Keyhop $V" --generate-notes >/dev/null
+fi
+
+# Homebrew cannot build two things at once, and another release cleans up the build tools at its end.
+others() { ps -axo pid=,ppid=,command= | awk -v me=$$ '$1 != me && $2 != me && ($3 ~ /ruby/ && /brew\.rb/ || $3 ~ /bash$/ && $4 ~ /scripts\/release\.sh$/) { print $1 }'; }
+while [ -n "$(others)" ]; do echo "waiting for another Homebrew or release:" $(others); sleep 5; done
 
 echo "==> 2/4 Homebrew tap: point the formula at v$V"
 brew tap "${FORMULA%/*}" >/dev/null 2>&1 || true
