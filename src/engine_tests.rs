@@ -178,6 +178,46 @@ fn space_clicks_the_middle_of_what_is_typed() {
 }
 
 #[test]
+fn the_burst_comes_with_the_click() {
+    let mut d = Desk::new("");
+    d.tap("left-cmd").press("a q");
+    assert_eq!(d.e.hit(), None);
+    d.press("q").wait(0.1);
+    let at = d.e.pointer();
+    assert_eq!(d.e.hit(), Some((at, Button::Left)));
+    assert_eq!(d.e.hit(), None, "once");
+    // Not for hints, free mode or going there without a click.
+    d.hints().answer(3).press("a").wait(0.1);
+    d.tap("right-opt").press("space").wait(0.1).tap("right-opt");
+    d.tap("left-cmd").press("a q esc").wait(0.1);
+    assert_eq!(d.e.hit(), None);
+    d.tap("left-cmd").press("a").modifier("right-opt", true).press("space").modifier("right-opt", false).wait(0.1);
+    assert_eq!(d.e.hit().map(|h| h.1), Some(Button::Right));
+}
+
+#[test]
+fn four_keys_and_rows_that_pick_together() {
+    let row = "{ cols = 1, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }";
+    let all = "{ cols = 10, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }";
+    let mut d = Desk::new(&format!("[grid]\nfirst = {all}\nsecond = {row}\nthird = {row}\nfourth = {all}\n"));
+    // Any key of a row will do. Nothing happens before the fourth.
+    for keys in ["u q z", "u p m", "u u /"] {
+        d.tap("left-cmd").press(keys);
+        assert_eq!((d.did().as_str(), d.path()), ("", Some(vec![6, 0, 2])), "{keys}");
+        d.press("a").wait(0.1);
+        assert_eq!((d.path(), d.e.pointer()), (None, pt(1548.8, 1440.0 / 9.0 - 1440.0 / 54.0)), "{keys}");
+        assert_eq!(d.did(), "Left1 1549,133 | up 1549,133", "{keys}");
+    }
+    // A step back takes one key back, and Esc goes there only with three keys typed.
+    d.tap("left-cmd").press("u j backspace");
+    assert_eq!(d.path(), Some(vec![6]));
+    d.press("j esc");
+    assert_eq!((d.path(), d.e.pointer().x), (None, 1548.8));
+    d.tap("left-cmd").press("u j j esc");
+    assert_eq!((d.did().as_str(), d.path(), d.e.pointer()), ("", None, pt(1664.0, 240.0)));
+}
+
+#[test]
 fn escape_after_two_keys_only_moves() {
     let mut d = Desk::new(config::CHANGED);
     d.tap("left-cmd").press("a a esc");
@@ -616,6 +656,59 @@ fn hints_click_what_is_typed() {
     assert!(!d.hinting());
     assert!(!d.down("s"), "the next one is typed text");
     assert!(!d.e.wants_keys(), "asleep again");
+}
+
+#[test]
+fn one_key_changes_the_grid() {
+    let mut d = Desk::new("");
+    let kind = |d: &Desk| (d.e.cfg.which, d.e.view().grid.map(|g| g.path));
+    d.tap("left-cmd").press("d");
+    assert_eq!(kind(&d), (0, Some(vec![2])));
+    // What has been typed means something else in the next one, so it is gone.
+    d.press("tab");
+    assert_eq!(kind(&d), (1, Some(vec![])));
+    // Steps: the block of D, its first step with either hand, and the first place in it.
+    d.press("d").press("u").press("q");
+    assert_eq!(kind(&d), (1, None));
+    let first = d.did();
+    d.tap("left-cmd").press("d").press("w").press("q");
+    assert!(first.starts_with("Left1 "), "{first}");
+    assert_eq!(d.did(), first);
+    // It stays that one until the key comes again, and after the last comes the first.
+    d.tap("left-cmd").press("tab");
+    assert_eq!(kind(&d), (2, Some(vec![])));
+    d.press("d").press("p").press("a").tap("left-cmd").press("tab");
+    assert_eq!(kind(&d), (0, Some(vec![])));
+    // Without an open grid, the key is for the app.
+    d.press("esc");
+    assert!(!d.down("tab"));
+}
+
+#[test]
+fn the_same_key_again_opens() {
+    let file = |x: f64| hints::Target { at: Rect::new(x, 100.0, 100.0, 100.0), opens: true };
+    let show = |d: &mut Desk| {
+        d.hints();
+        d.acts.extend(d.e.take());
+        let ask = d.acts.iter().rev().find_map(|a| if let Act::Look(i) = a { Some(*i) } else { None }).unwrap();
+        d.e.targets(ask, &[file(100.0), file(300.0)]);
+    };
+    let mut d = Desk::new("");
+    show(&mut d);
+    d.press("s").wait(0.1).press("s");
+    assert_eq!(d.did(), "Left1 350,150 | up 350,150 | Left2 350,150 | up 350,150");
+    assert!(!d.e.active() && !d.down("s"), "only once");
+    // Another key, a shortcut, or the same one later is for the app, and Keyhop stops listening.
+    show(&mut d);
+    d.press("s").wait(0.1);
+    assert!(d.e.wants_keys() && !d.down("a"));
+    assert!(!d.down("s"), "too late after another key");
+    show(&mut d);
+    d.press("s").wait(0.6);
+    assert!(!d.e.wants_keys() && !d.down("s"));
+    show(&mut d);
+    d.press("s").wait(0.1).modifier("left-cmd", true);
+    assert!(!d.down("s"));
 }
 
 #[test]

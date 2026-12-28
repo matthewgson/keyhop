@@ -56,6 +56,10 @@ impl Rect {
         let (w, h) = (self.w / cols as f64, self.h / rows as f64);
         Rect::new(self.x + w * (i % cols) as f64, self.y + h * (i / cols) as f64, w, h)
     }
+    /// Larger by `by` on every side.
+    pub fn grown(&self, by: f64) -> Rect {
+        Rect::new(self.x - by, self.y - by, self.w + by * 2.0, self.h + by * 2.0)
+    }
     /// The nearest point inside. The pointer can reach a display's last point but not its edge.
     pub fn clamp(&self, p: Point) -> Point {
         pt(p.x.min(self.right() - 1.0).max(self.x), p.y.min(self.bottom() - 1.0).max(self.y))

@@ -59,17 +59,33 @@ exit = 'esc'
 
 # --- The grid: type a place -------------------------------------------------------------------
 
-# Each level divides the cell picked in the one before. `keys` names its cells row by row.
+# There are three grids, and `next-grid` goes from one to the next while a grid is open. Keyhop remembers the last
+# one. In each, a key divides the cell picked by the one before. `keys` names the cells row by row; if there are twice
+# as many keys as cells, two go to each.
+# Columns: the home row for the column, then a row, then a place in it.
 [grid]
 first = { cols = 10, rows = 1, keys = 'ASDFG HJKL;' }
 second = { cols = 1, rows = 30, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
 third = { cols = 10, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
+
+# Steps: the block that is where the key is on the keyboard, then one of nine steps down, then a place in it.
+[grid.steps]
+first = { cols = 10, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
+second = { cols = 1, rows = 9, keys = 'WU EI RO SJ DK FL XM C, V.' }
+third = { cols = 10, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
+
+# Stairs: the same block, then a line of it, then the home row from left to right.
+[grid.stairs]
+first = { cols = 10, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
+second = { cols = 1, rows = 30, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }
+third = { cols = 10, rows = 1, keys = 'ASDFG HJKL;' }
 
 [grid.keys]
 click = 'space'             # in the middle of what has been typed so far
 hold-to-right-click = 'right-opt'   # held during the last key or `click`
 back = 'backspace'
 hide = 'esc'                # with two keys typed, the pointer goes there, without a click
+next-grid = 'tab'
 screen-left = 'tap left-shift'      # the grid of another display
 screen-right = 'tap right-shift'
 
@@ -85,12 +101,13 @@ keys = 'ASDFGHJKLXCVBN'     # what labels are made of
 [timing]
 tap = 250                   # longest press that counts as a tap
 twice = 300                 # longest time between the two taps of a double tap
-again = 400                 # a click key of free mode once more within this: double click, then triple
+again = 400                 # a click key of free mode, or the last key of a file's label, once more within this: double click
 
 # --- Looks ------------------------------------------------------------------------------------
 
 [look]
 opacity = 1.0               # of the whole grid
+dim = 0.3                   # how much darker the screen gets below it
 tint = 0.25                 # of the column colors
 lines = 0.5                 # between cells
 border = 3                  # width of the lines between columns
@@ -100,8 +117,9 @@ spread = 0.5                # between the two letters: 0 is a word, 1 fills the 
 fine-text = 0.75
 font = 'JetBrainsMono-Light'        # Menlo, if this one is not installed
 colors = ['#2b8ac4', '#2f6bd0', '#4a55d6', '#6c4ad0', '#9043c2', '#b13fa6', '#c84480', '#d2525a', '#d56e3c', '#d18f2e']
-pick = '#ff950040'          # behind what has been picked
+pick = '#ff950000'          # behind what has been picked. By default nothing: all the rest gets darker
 dot = '#ff9500'             # where a click will land
+effects = 160               # how long the movements of the grid take, in milliseconds. They delay nothing. 0: none
 ring-size = 46              # around the pointer in free mode; 0 hides it
 ring = '#ff9500'
 ring-down = '#0a84ff'       # while a button is held

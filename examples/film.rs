@@ -5,6 +5,8 @@
 
 #[path = "../src/above.rs"]
 mod above;
+#[path = "../src/board.rs"]
+mod board;
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/engine.rs"]
@@ -17,6 +19,8 @@ mod geom;
 mod hints;
 #[path = "../src/keys.rs"]
 mod keys;
+#[path = "../src/layer.rs"]
+mod layer;
 #[path = "../src/overlay.rs"]
 mod overlay;
 #[path = "../src/toml.rs"]
@@ -32,7 +36,8 @@ use engine::{Act, Engine};
 use ffi::{Cf, Id, NIL, cfstr};
 use geom::{Point, Rect, pt};
 use keys::Mods;
-use overlay::{Board, Labels};
+use board::Board;
+use overlay::Labels;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -412,7 +417,8 @@ impl Film {
     /// The letters that lead to a place.
     fn letters(&self, p: Point) -> [String; 3] {
         let mut r = SCREEN;
-        self.cfg.levels.each_ref().map(|l| {
+        [0, 1, 2].map(|n| {
+            let l = &self.cfg.levels()[n];
             let i = (0..l.keys.len()).find(|i| r.cell(l.cols, l.rows, *i).contains(p)).expect("on the screen");
             r = r.cell(l.cols, l.rows, i);
             keys::name_of(l.keys[i].1).to_string()
@@ -420,7 +426,7 @@ impl Film {
     }
     /// The first two letters for a cell whose middle is in `r`.
     fn cell_in(&self, r: Rect) -> [String; 2] {
-        let [a, b, _] = &self.cfg.levels;
+        let (a, b) = (&self.cfg.levels()[0], &self.cfg.levels()[1]);
         let middles = (0..a.keys.len()).flat_map(|i| (0..b.keys.len()).map(move |j| SCREEN.cell(a.cols, a.rows, i).cell(b.cols, b.rows, j).center()));
         let p = middles.filter(|p| r.contains(*p)).min_by(|p, q| p.far(r.center()).total_cmp(&q.far(r.center()))).expect("a cell");
         let [a, b, _] = self.letters(p);

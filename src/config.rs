@@ -22,6 +22,7 @@ pub enum N {
     Twice,
     Again,
     Opacity,
+    Dim,
     Tint,
     Lines,
     Border,
@@ -29,6 +30,7 @@ pub enum N {
     Text,
     Spread,
     FineText,
+    Effects,
     RingSize,
     LabelSize,
     VolumeStep,
@@ -51,7 +53,7 @@ const fn num(n: N, at: (&'static str, &'static str), label: &'static str, unit: 
     Num { n, section: at.0, key: at.1, label, unit, min: range.0, max: range.1, step: range.2 }
 }
 
-pub const NUMS: [Num; 23] = [
+pub const NUMS: [Num; 25] = [
     num(N::Speed, ("free", "speed"), "Pointer speed", "pt/s", (50.0, 2000.0, 10.0)),
     num(N::Faster, ("free", "faster"), "Faster, per key held", "×", (1.0, 8.0, 0.1)),
     num(N::Slower, ("free", "slower"), "Slower", "÷", (1.0, 10.0, 0.1)),
@@ -64,6 +66,7 @@ pub const NUMS: [Num; 23] = [
     num(N::Twice, ("timing", "twice"), "Double tap within", "ms", (100.0, 600.0, 10.0)),
     num(N::Again, ("timing", "again"), "Double click within", "ms", (0.0, 1000.0, 10.0)),
     num(N::Opacity, ("look", "opacity"), "Grid strength", "", (0.1, 1.0, 0.05)),
+    num(N::Dim, ("look", "dim"), "Dim the screen below", "", (0.0, 0.9, 0.05)),
     num(N::Tint, ("look", "tint"), "Column colors", "", (0.0, 1.0, 0.01)),
     num(N::Lines, ("look", "lines"), "Lines", "", (0.0, 1.0, 0.05)),
     num(N::Border, ("look", "border"), "Column borders", "pt", (0.0, 8.0, 0.5)),
@@ -71,6 +74,7 @@ pub const NUMS: [Num; 23] = [
     num(N::Text, ("look", "text"), "Letter size", "", (0.15, 0.9, 0.01)),
     num(N::Spread, ("look", "spread"), "Space between letters", "", (0.0, 1.0, 0.05)),
     num(N::FineText, ("look", "fine-text"), "Small letter size", "", (0.2, 1.0, 0.01)),
+    num(N::Effects, ("look", "effects"), "Effects of the grid", "ms", (0.0, 600.0, 10.0)),
     num(N::RingSize, ("look", "ring-size"), "Free mode ring", "pt", (0.0, 120.0, 2.0)),
     num(N::LabelSize, ("look", "label-size"), "Hint labels", "pt", (8.0, 24.0, 1.0)),
     num(N::VolumeStep, ("monitor", "volume-step"), "Volume, per press", "%", (0.25, 25.0, 0.25)),
@@ -87,7 +91,7 @@ const fn keys(section: &'static str, key: &'static str, label: &'static str) -> 
     Keys { section, key, label }
 }
 
-pub const KEYS: [Keys; 29] = [
+pub const KEYS: [Keys; 30] = [
     keys("start", "grid", "Grid"),
     keys("start", "free", "Free mode"),
     keys("start", "hints", "Hints"),
@@ -109,6 +113,7 @@ pub const KEYS: [Keys; 29] = [
     keys("grid.keys", "hold-to-right-click", "Hold for right click"),
     keys("grid.keys", "back", "Take back a key"),
     keys("grid.keys", "hide", "Close"),
+    keys("grid.keys", "next-grid", "The next grid"),
     keys("grid.keys", "screen-left", "Display to the left"),
     keys("grid.keys", "screen-right", "Display to the right"),
     keys("hints", "keys", "Labels made of"),
@@ -169,13 +174,15 @@ pub enum GridAct {
     Click,
     Back,
     Hide,
+    NextGrid,
     ScreenLeft,
     ScreenRight,
 }
-const GRID: [(&str, GridAct); 5] = [
+const GRID: [(&str, GridAct); 6] = [
     ("click", GridAct::Click),
     ("back", GridAct::Back),
     ("hide", GridAct::Hide),
+    ("next-grid", GridAct::NextGrid),
     ("screen-left", GridAct::ScreenLeft),
     ("screen-right", GridAct::ScreenRight),
 ];
@@ -197,14 +204,35 @@ const MONITOR: [(&str, Knob); 5] =
 pub struct Level {
     pub cols: usize,
     pub rows: usize,
+    /// One for each cell, or as many for each as there are: `each`.
     pub keys: Vec<(char, u16)>,
 }
+
+impl Level {
+    /// How many keys share a cell.
+    pub fn each(&self) -> usize {
+        (self.keys.len() / (self.cols * self.rows).max(1)).max(1)
+    }
+    /// Whether each cell has one key for either hand.
+    pub fn hands(&self) -> bool {
+        self.cols > 1 && self.each() == 2
+    }
+    /// The cell of the first key that is right.
+    pub fn pick(&self, right: impl Fn(&(char, u16)) -> bool) -> Option<usize> {
+        self.keys.iter().position(right).map(|i| i / self.each())
+    }
+}
+
+/// The grids to choose from: their names, and where the settings have them.
+pub const GRIDS: [(&str, &str); 3] = [("columns", "grid"), ("steps", "grid.steps"), ("stairs", "grid.stairs")];
 
 pub type Color = [f64; 4];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     nums: [f64; NUMS.len()],
+    /// Whether the user's own file says how long effects take. If not, macOS's Reduce Motion turns them off.
+    moves: bool,
     pub start: Vec<(Trigger, Start)>,
     /// Keys that become others on every keyboard, in the keyboards' own numbers.
     pub change: Vec<(u64, u64)>,
@@ -220,7 +248,10 @@ pub struct Config {
     pub off: Vec<Trigger>,
     /// What labels are made of.
     pub hint_keys: Vec<(char, u16)>,
-    pub levels: [Level; 3],
+    /// In the order of `GRIDS`, three or four levels each.
+    pub grids: Vec<Vec<Level>>,
+    /// Which of them is in use. Not a setting: a key changes it, and the app remembers it.
+    pub which: usize,
     pub free: Vec<(u16, FreeAct)>,
     pub grid: Vec<(Trigger, GridAct)>,
     pub hold_right: Mods,
@@ -237,6 +268,10 @@ pub struct Config {
 }
 
 impl Config {
+    /// Those of the grid in use.
+    pub fn levels(&self) -> &[Level] {
+        &self.grids[self.which]
+    }
     pub fn n(&self, n: N) -> f64 {
         self.nums[n as usize]
     }
@@ -256,7 +291,7 @@ impl Config {
     }
     /// Every key that means something in the grid, in hints or in free mode.
     pub fn all_keys(&self) -> Vec<u16> {
-        let rows = self.levels.iter().flat_map(|l| &l.keys).chain(&self.hint_keys).map(|k| k.1);
+        let rows = self.grids.iter().flatten().flat_map(|l| &l.keys).chain(&self.hint_keys).map(|k| k.1);
         rows.chain(self.free.iter().map(|f| f.0)).chain(self.grid.iter().filter_map(|g| g.0.plain())).collect()
     }
     pub fn starts(&self, t: Trigger) -> Option<Start> {
@@ -296,6 +331,9 @@ pub fn load() -> (Config, Vec<String>) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => parse(""),
         Err(e) => (parse("").0, vec![format!("{}: {e}", path().display())]),
     };
+    if !c.moves && crate::layer::calm() {
+        c.set(N::Effects, 0.0);
+    }
     if crate::remap::are_off() {
         (c.change, c.without, c.only, c.alone, c.with_fn, c.off) = Default::default();
     }
@@ -312,6 +350,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
         Ok(user) => {
             unknown(&user, &base, "", &mut wrong);
             c.read(&user, &mut wrong);
+            c.moves = matches!(user.get("look"), Some(Value::Table(l)) if l.get("effects").is_some());
             for (t, k) in &c.monitor {
                 if c.starts(*t).is_some() || c.off.contains(t) {
                     let name = MONITOR.iter().find(|m| m.1 == *k).map_or("", |m| m.0);
@@ -320,7 +359,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
             }
             for (t, a) in &c.grid {
                 let letter = |k: &&(char, u16)| Some(k.1) == t.plain();
-                if let Some(k) = c.levels.iter().flat_map(|l| &l.keys).chain(&c.hint_keys).find(letter) {
+                if let Some(k) = c.grids.iter().flatten().flat_map(|l| &l.keys).chain(&c.hint_keys).find(letter) {
                     let name = GRID.iter().find(|g| g.1 == *a).map_or("", |g| g.0);
                     wrong.push(format!("grid.keys.{name}: '{}' picks a place already", name_of(k.1)));
                 }
@@ -335,6 +374,8 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
 fn unknown(user: &Table, base: &Table, at: &str, wrong: &mut Vec<String>) {
     for (k, v) in &user.0 {
         match (v, base.get(k)) {
+            // The one setting that has no default: most grids have three levels.
+            (_, None) if at.starts_with("grid.") && k == "fourth" => {}
             (_, None) => wrong.push(format!("{at}{k}: there is no such setting")),
             // In here the names are keys and keyboards.
             (Value::Table(_), Some(Value::Table(_))) if at == "keys." => {}
@@ -430,8 +471,16 @@ impl Config {
         take("keys.with-fn", &mut |v| pairs(v, keys::code, keys::code).map(|x| self.with_fn = x));
         take("keys.off", &mut |v| triggers(v).map(|x| self.off = x));
         take("hints.keys", &mut |v| labels(v).map(|x| self.hint_keys = x));
-        for (i, name) in ["grid.first", "grid.second", "grid.third"].iter().enumerate() {
-            take(name, &mut |v| level(v).map(|l| self.levels[i] = l));
+        self.grids.resize(GRIDS.len(), vec![]);
+        for (levels, (_, at)) in self.grids.iter_mut().zip(GRIDS) {
+            for (i, name) in ["first", "second", "third", "fourth"].iter().enumerate() {
+                take(&format!("{at}.{name}"), &mut |v| {
+                    let l = level(v)?;
+                    levels.resize(levels.len().max(i + 1), Level::default());
+                    levels[i] = l;
+                    Ok(())
+                });
+            }
         }
         let mut said = vec![];
         for (name, a) in FREE {
@@ -499,7 +548,8 @@ fn level(v: &Value) -> Result<Level, String> {
     let size = |k: &str| t.get(k).and_then(Value::num).filter(|n| (1.0..=60.0).contains(n) && n.fract() == 0.0).ok_or(format!("{k} should be 1 to 60"));
     let l = Level { cols: size("cols")? as usize, rows: size("rows")? as usize, keys: row(t.get("keys").ok_or("there are no keys")?)? };
     let cells = l.cols * l.rows;
-    if l.keys.len() == cells { Ok(l) } else { Err(format!("{cells} cells need {cells} keys, not {}", l.keys.len())) }
+    let fits = l.keys.len() >= cells && l.keys.len().is_multiple_of(cells);
+    if fits { Ok(l) } else { Err(format!("{cells} cells need {cells} keys, not {} (or more, if each gets as many)", l.keys.len())) }
 }
 
 /// Section, key, and the new value as the file has it.
@@ -613,6 +663,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fourth_level_and_keys_that_share_a_cell() {
+        let rows = "{ cols = 1, rows = 3, keys = 'QWERT YUIOP ASDFG HJKL; ZXCVB NM,./' }";
+        let (c, wrong) = parse(&format!("[grid]\nsecond = {rows}\nfourth = {rows}"));
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(c.levels().iter().map(Level::each).collect::<Vec<_>>(), [1, 10, 1, 10]);
+        let pick = |level: usize, k: char| c.levels()[level].pick(|x| x.0 == k);
+        assert_eq!(['Q', 'P', 'A', ';', 'Z', '/', '1'].map(|k| pick(1, k)), [Some(0), Some(0), Some(1), Some(1), Some(2), Some(2), None]);
+        assert_eq!(pick(2, ';'), Some(19));
+        for keys in ["QW", "QWER"] {
+            let (c, wrong) = parse(&format!("[grid]\nsecond = {{ cols = 1, rows = 3, keys = '{keys}' }}"));
+            assert!(wrong.len() == 1 && wrong[0].contains("3 cells need 3 keys"), "{wrong:?}");
+            assert_eq!(c.levels().len(), 3);
+        }
+    }
+
+    #[test]
     fn the_defaults_are_complete() {
         let (c, wrong) = parse("");
         assert!(wrong.is_empty(), "{wrong:?}");
@@ -621,7 +687,9 @@ mod tests {
             assert_eq!(d.n as usize, i, "{} is out of order", d.key);
             assert!(at(&toml::parse(DEFAULT).unwrap(), &format!("{}.{}", d.section, d.key)).is_some(), "{} has no default", d.key);
         }
-        assert_eq!(c.levels.each_ref().map(|l| l.keys.len()), [10, 30, 30]);
+        let keys = |i: usize| c.grids[i].iter().map(|l| (l.keys.len(), l.cols * l.rows)).collect::<Vec<_>>();
+        assert_eq!([keys(0), keys(1), keys(2)], [[(10, 10), (30, 30), (30, 30)], [(30, 30), (18, 9), (30, 30)], [(30, 30), (30, 30), (10, 10)]]);
+        assert_eq!((c.which, c.levels()), (0, &c.grids[0][..]));
         assert_eq!(c.start[0], (Trigger::Tap(Mods::named("left-cmd")), Start::Grid));
         for d in &KEYS {
             assert!(at(&toml::parse(DEFAULT).unwrap(), &format!("{}.{}", d.section, d.key)).is_some(), "{} has no default", d.key);
@@ -639,6 +707,13 @@ mod tests {
         assert_eq!((c.n(N::Speed), c.n(N::Faster)), (500.0, 3.0));
         assert_eq!(c.free.iter().filter(|(_, a)| *a == FreeAct::Faster).collect::<Vec<_>>(), [&(14, FreeAct::Faster)]);
         assert_eq!((c.free_act(36), c.free_act(1)), (Some(FreeAct::Click), None));
+    }
+
+    #[test]
+    fn asking_for_effects_counts_more_than_reduce_motion() {
+        assert!(!parse("").0.moves && !parse("[look]\nopacity = 0.5").0.moves);
+        let c = parse("[look]\neffects = 300").0;
+        assert!(c.moves && c.n(N::Effects) == 300.0);
     }
 
     #[test]

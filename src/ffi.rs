@@ -41,6 +41,8 @@ unsafe extern "C" {
     fn CFArrayGetCount(a: Id) -> isize;
     fn CFArrayGetValueAtIndex(a: Id, i: isize) -> Id;
     fn CFNumberCreate(a: Id, kind: isize, v: *const c_void) -> Id;
+    fn CGWindowListCopyWindowInfo(options: u32, beside: u32) -> Id;
+    fn CGRectMakeWithDictionaryRepresentation(d: Id, r: *mut Rect) -> bool;
     fn CFNumberGetValue(n: Id, kind: isize, v: *mut c_void) -> u8;
     fn CFStringGetCString(s: Id, b: *mut u8, n: isize, enc: u32) -> u8;
     static kCFBooleanTrue: Id;
@@ -90,6 +92,10 @@ unsafe extern "C" {
     static kCGColorSpaceSRGB: Id;
     fn CGBitmapContextCreate(data: *mut u8, w: usize, h: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
     fn CGBitmapContextCreateImage(c: Id) -> Id;
+    #[cfg(test)]
+    fn CGBitmapContextGetData(c: Id) -> *const u8;
+    #[cfg(test)]
+    fn CGBitmapContextGetBytesPerRow(c: Id) -> usize;
     fn CGContextSetFillColorWithColor(c: Id, color: Id);
     fn CGContextFillRect(c: Id, r: Rect);
     fn CGContextSetShadowWithColor(c: Id, offset: Point, blur: f64, color: Id);
@@ -215,6 +221,16 @@ pub fn number(n: Id) -> i64 {
         unsafe { CFNumberGetValue(n, INT64, (&raw mut v).cast()) };
     }
     v
+}
+/// The windows on the screen but not the desktop, from front to back: whose they are, their level and place.
+pub fn windows() -> Vec<(i32, i64, Rect)> {
+    let list = Cf::own(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) });
+    let one = |w: Id| {
+        let (d, mut r) = (value(w, name!("kCGWindowBounds")), Rect::default());
+        let known = !d.is_null() && unsafe { CGRectMakeWithDictionaryRepresentation(d, &mut r) };
+        known.then(|| (number(value(w, name!("kCGWindowOwnerPID"))) as i32, number(value(w, name!("kCGWindowLayer"))), r))
+    };
+    list.iter().flat_map(|l| items(l.id())).filter_map(one).collect()
 }
 /// A text, if that is what it is.
 pub fn string(o: Id) -> Option<String> {
@@ -605,6 +621,10 @@ impl Canvas {
     }
     pub fn picture(&self) -> Cf {
         Cf::own(unsafe { CGBitmapContextCreateImage(self.cg.0) }).expect("a picture")
+    }
+    #[cfg(test)]
+    pub fn bytes(&self) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(CGBitmapContextGetData(self.cg.0), CGBitmapContextGetBytesPerRow(self.cg.0) * self.h as usize).to_vec() }
     }
     /// The same, moved to the right by `to`, which counts in points.
     pub fn layer_at(&self, root: Id, scale: f64, to: Point) {

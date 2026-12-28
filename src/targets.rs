@@ -1,12 +1,14 @@
-//! What can be clicked in the front window, read through macOS's Accessibility functions.
+//! What can be clicked in the front window, or on the desktop if there is none, read through macOS's
+//! Accessibility functions.
 //!
 //! Every question to an app costs it about 0.1 ms, so speed is a matter of asking little: nothing out
 //! of sight, only the visible rows of a list, and web pages are asked for their visible controls
 //! instead of being walked. All of this runs on a thread of its own: an app that is slow to answer
 //! must not hold up the keyboard.
 
-use crate::ffi::{Cf, Id, NIL, array, is_array, items, name, whole};
+use crate::ffi::{self, Cf, Id, NIL, array, is_array, items, msg, name, whole};
 use crate::geom::{Point, Rect};
+use crate::hints::Target;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -87,7 +89,7 @@ impl Info {
 }
 
 pub struct Reading {
-    pub found: Vec<Rect>,
+    pub found: Vec<Target>,
     /// How many elements were asked.
     pub asked: usize,
     pub web: bool,
@@ -99,8 +101,8 @@ pub struct Reading {
 }
 
 /// Read the front window of the app that has the keyboard. `front` is the app to use if macOS does
-/// not say which one that is.
-pub fn read(front: i32, forced: bool) -> Reading {
+/// not say which one that is. With no window on any of the `screens`, read the desktop.
+pub fn read(front: i32, forced: bool, screens: &[Rect]) -> Reading {
     let t = Instant::now();
     let names = [name!("AXRole"), name!("AXPosition"), name!("AXSize"), name!("AXEnabled"), name!("AXChildren")];
     let mut r = Reading { found: vec![], asked: 0, web: false, took: Duration::ZERO, small: array(&names[..4]), whole: array(&names), end: t + LIMIT };
@@ -117,9 +119,10 @@ pub fn read(front: i32, forced: bool) -> Reading {
     // And Chrome by being asked for this.
     drop(get(app.id(), name!("AXRole")));
 
+    let finder = finder();
     loop {
         r.found.clear();
-        let w = window(app.id());
+        let w = window(app.id(), Some(pid) == finder);
         if let Some(w) = &w {
             r.visit(w.id(), EVERYWHERE, 0, false);
         }
@@ -135,13 +138,29 @@ pub fn read(front: i32, forced: bool) -> Reading {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    if !r.found.iter().any(|t| screens.iter().any(|s| s.contains(t.at.center()))) {
+        finder.into_iter().for_each(|f| r.desktop(f));
+    }
     r.took = t.elapsed();
     r
 }
 
-fn window(app: Id) -> Option<Cf> {
+/// The app that shows the desktop.
+fn finder() -> Option<i32> {
+    let list = msg!(Id; ffi::class(c"NSRunningApplication"), c"runningApplicationsWithBundleIdentifier:", Id = name!("com.apple.finder"));
+    items(list).next().map(|a| msg!(i32; a, c"processIdentifier"))
+}
+
+/// Finder calls the desktop a window too. Without the keyboard in a real one, that is what one sees.
+fn window(app: Id, finder: bool) -> Option<Cf> {
     let any = || items(get(app, name!("AXWindows"))?.id()).next().and_then(Cf::keep);
-    get(app, name!("AXFocusedWindow")).or_else(|| get(app, name!("AXMainWindow"))).or_else(any)
+    let real = get(app, name!("AXFocusedWindow")).or_else(|| get(app, name!("AXMainWindow")));
+    if finder { real.filter(|w| !is_scroll_area(w.id())) } else { real.or_else(any) }
+}
+
+fn is_scroll_area(e: Id) -> bool {
+    let Some(r) = get(e, name!("AXRole")) else { return false };
+    ffi::string(r.id()).is_some_and(|r| r == "AXScrollArea")
 }
 
 impl Reading {
@@ -153,10 +172,30 @@ impl Reading {
         Cf::own(v).filter(|_| error == 0).map(|all| Info { all })
     }
 
-    fn keep(&mut self, at: Rect) {
+    fn keep(&mut self, at: Rect, opens: bool) {
         if at.w >= 4.0 && at.h >= 4.0 && at.w < 1e5 {
-            self.found.push(at);
+            self.found.push(Target { at, opens });
         }
+    }
+
+    /// Files, folders and widgets on the desktop, but not those behind a window.
+    fn desktop(&mut self, finder: i32) {
+        self.found.clear();
+        let app = Cf::own(unsafe { AXUIElementCreateApplication(finder) }).expect("an app");
+        let all = get(app.id(), name!("AXChildren")).filter(|v| is_array(v.id()));
+        for area in all.iter().flat_map(|v| items(v.id())).filter(|e| is_scroll_area(*e)) {
+            let views = get(area, name!("AXChildren")).filter(|v| is_array(v.id()));
+            for view in views.iter().flat_map(|v| items(v.id())) {
+                let things = get(view, name!("AXChildren")).filter(|v| is_array(v.id()));
+                for e in things.iter().flat_map(|v| items(v.id())) {
+                    if let Some(i) = self.ask(e, false) {
+                        i.frame().into_iter().for_each(|f| self.keep(f, i.role(&mut [0; 48]) == "AXImage"));
+                    }
+                }
+            }
+        }
+        let above: Vec<Rect> = ffi::windows().into_iter().filter(|w| w.1 == 0).map(|w| w.2).collect();
+        self.found.retain(|t| !above.iter().any(|w| w.contains(t.at.center())));
     }
 
     /// Collect what can be clicked in `e`. `view` is the part of the screen that it can be seen in.
@@ -185,13 +224,13 @@ impl Reading {
             "AXButton" | "AXLink" | "AXCheckBox" | "AXRadioButton" | "AXPopUpButton" | "AXMenuButton" | "AXDisclosureTriangle" | "AXSlider" | "AXIncrementor"
             | "AXColorWell" | "AXMenuItem" | "AXMenuBarItem" | "AXDockItem" | "AXTab" => {
                 if i.enabled() {
-                    self.keep(seen);
+                    self.keep(seen, false);
                 }
             }
             "AXTextField" | "AXTextArea" | "AXComboBox" => {
                 // In a list these are names that can be edited, and the row is what to click.
                 if !in_row && i.enabled() {
-                    self.keep(seen);
+                    self.keep(seen, false);
                 }
             }
             "AXStaticText" | "AXScrollBar" | "AXSplitter" | "AXGrowArea" | "AXRuler" | "AXValueIndicator" | "AXProgressIndicator" | "AXBusyIndicator" | "AXMenuBar" => {}
@@ -206,7 +245,7 @@ impl Reading {
             }
             _ => {
                 if role == "AXRow" || role == "AXCell" && !in_row {
-                    self.keep(seen);
+                    self.keep(seen, true);
                 }
                 let row = in_row || matches!(role, "AXRow" | "AXCell");
                 let mut leaf = true;
@@ -214,9 +253,12 @@ impl Reading {
                     leaf = false;
                     self.visit(k, seen, depth + 1, row);
                 }
-                // Buttons that do not say so.
-                if leaf && !row && matches!(role, "AXGroup" | "AXImage" | "AXUnknown") && presses(e) {
-                    self.keep(seen);
+                // Buttons that do not say so, and files.
+                if leaf && !row && matches!(role, "AXGroup" | "AXImage" | "AXUnknown") {
+                    let (press, open) = does(e);
+                    if press || open {
+                        self.keep(seen, open);
+                    }
                 }
             }
         }
@@ -244,19 +286,18 @@ impl Reading {
             self.web = true;
             let Some(i) = self.ask(e, false) else { continue };
             if let Some(f) = i.frame().filter(|_| i.enabled()) {
-                self.keep(f.overlap(view));
+                self.keep(f.overlap(view), false);
             }
         }
         true
     }
 }
 
-fn presses(e: Id) -> bool {
+/// Whether it can be pressed, and whether it can be opened.
+fn does(e: Id) -> (bool, bool) {
     let mut v = NIL;
     unsafe { AXUIElementCopyActionNames(e, &mut v) };
-    let Some(a) = Cf::own(v) else { return false };
-    items(a.id()).any(|n| {
-        let mut b = [0u8; 32];
-        unsafe { CFStringGetCString(n, b.as_mut_ptr(), 32, 0x0800_0100) != 0 && b.starts_with(b"AXPress\0") }
-    })
+    let Some(a) = Cf::own(v) else { return (false, false) };
+    let has = |action: &str| items(a.id()).any(|n| ffi::text(n).is_some_and(|n| n == action));
+    (has("AXPress"), has("AXOpen"))
 }

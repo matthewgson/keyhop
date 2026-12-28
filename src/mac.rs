@@ -5,7 +5,7 @@
 
 use crate::ddc::Wire;
 use crate::dials::{Display, Loud, Output, Table, World};
-use crate::ffi::{self, Cf, Id, NIL, cfstr, find, items, name, number, value};
+use crate::ffi::{self, Cf, Id, NIL, cfstr, find, name, value};
 use crate::geom::{Point, Rect};
 use crate::sound::{self, Address, EVERYWHERE, OUTPUT, Quiet, SYSTEM, State, code};
 use std::collections::HashMap;
@@ -24,8 +24,7 @@ unsafe extern "C" {
     fn CGDisplayGammaTableCapacity(d: u32) -> u32;
     fn CGGetDisplayTransferByTable(d: u32, room: u32, r: *mut f32, g: *mut f32, b: *mut f32, count: *mut u32) -> i32;
     fn CGSetDisplayTransferByTable(d: u32, n: u32, r: *const f32, g: *const f32, b: *const f32) -> i32;
-    fn CGWindowListCopyWindowInfo(options: u32, beside: u32) -> Id;
-    fn CGRectMakeWithDictionaryRepresentation(d: Id, r: *mut Rect) -> bool;
+
 }
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -268,16 +267,8 @@ impl World for Mac {
     }
 
     fn focused(&mut self, all: &[Display], front: i32, pointer: Point) -> usize {
-        // On the screen, without the desktop, from front to back.
-        let list = Cf::own(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) });
-        let own = |w: &Id| number(value(*w, name!("kCGWindowOwnerPID"))) == i64::from(front);
-        let frame = |w: Id| {
-            let (d, mut r) = (value(w, name!("kCGWindowBounds")), Rect::default());
-            (!d.is_null() && unsafe { CGRectMakeWithDictionaryRepresentation(d, &mut r) }).then_some(r)
-        };
         // Not a mere speck, as some apps have.
-        let real = |r: &Rect| r.w >= 60.0 && r.h >= 60.0;
-        let window = list.as_ref().and_then(|l| items(l.id()).filter(own).filter_map(frame).find(real));
+        let window = ffi::windows().into_iter().find(|(pid, _, r)| *pid == front && r.w >= 60.0 && r.h >= 60.0).map(|w| w.2);
         window.and_then(|r| place(all, r)).or_else(|| all.iter().position(|d| d.frame.contains(pointer))).unwrap_or(0)
     }
 

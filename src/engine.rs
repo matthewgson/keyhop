@@ -3,7 +3,7 @@
 
 use crate::config::{Config, FreeAct, GridAct, N, Start};
 use crate::geom::{Point, Rect, pt, travel};
-use crate::hints::{self, Mark};
+use crate::hints::{self, Mark, Target};
 use crate::keys::{Mods, Trigger, is_function_key, own_flags};
 use std::collections::VecDeque;
 
@@ -127,11 +127,17 @@ pub struct Engine {
     grid: Option<Grid>,
     hints: Option<Hints>,
     asked: u32,
+    /// The last key of a label that clicked something which opens, where that is, and until when the same key
+    /// clicks again.
+    twice: Option<(u16, Point, f64)>,
     free: Option<Free>,
     eaten: Vec<Eaten>,
     queue: VecDeque<(f64, Act)>,
     out: Vec<Act>,
     secure: bool,
+    /// The click of the grid that is on its way, and the one that has just happened.
+    aimed: Option<(Point, Button)>,
+    hit: Option<(Point, Button)>,
 }
 
 impl Engine {
@@ -149,11 +155,14 @@ impl Engine {
             grid: None,
             hints: None,
             asked: 0,
+            twice: None,
             free: None,
             eaten: vec![],
             queue: VecDeque::new(),
             out: vec![],
             secure: false,
+            aimed: None,
+            hit: None,
         };
         e.set_screens(screens);
         e
@@ -202,7 +211,7 @@ impl Engine {
         !self.eaten.is_empty()
     }
     pub fn wants_keys(&self) -> bool {
-        self.active() || !self.eaten.is_empty() || !self.swapped.is_empty() || self.with_fn()
+        self.active() || self.twice.is_some() || !self.eaten.is_empty() || !self.swapped.is_empty() || self.with_fn()
     }
     /// Something of free mode is moving. Then `tick` should come with every picture of the display.
     pub fn moving(&self) -> bool {
@@ -347,7 +356,7 @@ impl Engine {
             } else if self.hints.is_some() {
                 self.hint_key(now, code)
             } else {
-                self.free_key(now, code)
+                self.open(now, code) || self.free_key(now, code)
             };
             if took {
                 self.eaten.push(Eaten { code, at: now, seen: false });
@@ -390,7 +399,7 @@ impl Engine {
 
     /// The cell that `path` leads to.
     fn region(&self, screen: usize, path: &[usize]) -> Rect {
-        path.iter().zip(&self.cfg.levels).fold(self.screens[screen], |r, (i, l)| r.cell(l.cols, l.rows, *i))
+        path.iter().zip(self.cfg.levels()).fold(self.screens[screen], |r, (i, l)| r.cell(l.cols, l.rows, *i))
     }
 
     fn grid_key(&mut self, now: f64, code: u16) -> bool {
@@ -399,19 +408,18 @@ impl Engine {
             return false;
         }
         let g = self.grid.as_mut().expect("the grid is up");
-        let cell = self.cfg.levels[g.path.len()].keys.iter().position(|k| k.1 == code);
+        let cell = self.cfg.levels()[g.path.len()].pick(|k| k.1 == code);
         if let Some(i) = cell {
             g.path.push(i);
-            if g.path.len() == self.cfg.levels.len()
+            if g.path.len() == self.cfg.levels().len()
                 && let Some(at) = self.aim()
             {
                 // At once, while the key is still down: nothing else can come of it.
-                self.grid = None;
-                self.click(now, at, self.mods);
+                self.grid_click(now, at);
             }
         } else if let Some(a) = self.cfg.grid_key(code) {
             // With only the last key missing, leaving means going there without a click.
-            let there = self.aim().filter(|_| a == GridAct::Hide && self.picked() + 1 == self.cfg.levels.len());
+            let there = self.aim().filter(|_| a == GridAct::Hide && self.picked() + 1 == self.cfg.levels().len());
             self.grid_act(now, a);
             if let Some(to) = there {
                 self.later(now, 0.0, Act::Move { to, flags: 0 });
@@ -447,12 +455,15 @@ impl Engine {
             // Without a key typed, there is no place to click yet.
             GridAct::Click => {
                 if let Some(at) = aim {
-                    self.grid = None;
-                    self.click(now, at, self.mods);
+                    self.grid_click(now, at);
                 }
             }
             GridAct::Back => drop(g.path.pop()),
             GridAct::Hide => self.hide(),
+            GridAct::NextGrid => {
+                g.path.clear();
+                self.cfg.which = (self.cfg.which + 1) % self.cfg.grids.len();
+            }
             GridAct::ScreenLeft | GridAct::ScreenRight => {
                 g.screen = (g.screen + if a == GridAct::ScreenLeft { count - 1 } else { 1 }) % count;
                 g.path.clear();
@@ -460,13 +471,24 @@ impl Engine {
         }
     }
 
+    fn grid_click(&mut self, now: f64, at: Point) {
+        self.grid = None;
+        let button = self.click(now, at, self.mods);
+        self.aimed = Some((at, button));
+    }
+    /// Where the grid has clicked, once after each time.
+    pub fn hit(&mut self) -> Option<(Point, Button)> {
+        self.hit.take()
+    }
+
     /// Go there and click. One modifier makes it a right click; others go along, as in a Shift-click.
-    fn click(&mut self, now: f64, at: Point, mods: Mods) {
+    fn click(&mut self, now: f64, at: Point, mods: Mods) -> Button {
         let button = if mods.has(self.cfg.hold_right) { Button::Right } else { Button::Left };
         let flags = mods.without(self.cfg.hold_right).flags();
         self.later(now, 0.0, Act::Move { to: at, flags });
         self.later(now, SETTLE, Act::Press { at, button, clicks: 1, flags });
         self.later(now, PRESS, Act::Release { at, button, clicks: 1, flags });
+        button
     }
 
     // --- Hints ------------------------------------------------------------------------------
@@ -478,13 +500,14 @@ impl Engine {
         self.grid = None;
         self.rest_free();
         // Until the answer is there, keys are kept from the app.
+        self.twice = None;
         self.asked += 1;
         self.hints = Some(Hints { ask: self.asked, since: now, marks: None, typed: vec![], old: self.mods });
         self.out.push(Act::Look(self.asked));
     }
 
     /// The answer to `Act::Look`.
-    pub fn targets(&mut self, ask: u32, found: &[Rect]) {
+    pub fn targets<T: Copy + Into<Target>>(&mut self, ask: u32, found: &[T]) {
         let Some(h) = self.hints.as_mut().filter(|h| h.ask == ask && h.marks.is_none()) else { return };
         let marks = hints::marks(found, &self.screens, self.cfg.hint_keys.len());
         if marks.is_empty() {
@@ -516,11 +539,12 @@ impl Engine {
             match marks.iter().find(|m| m.label.starts_with(&h.typed)) {
                 None => drop(h.typed.pop()),
                 Some(m) if m.label == h.typed => {
-                    let at = m.at;
+                    let (at, opens) = (m.at, m.opens);
                     self.hints = None;
                     // Shift opens a link in a new tab, for which browsers want Cmd.
                     let new_tab = mods.has(Mods::SHIFT);
                     self.click(now, at, if new_tab { mods.without(Mods::SHIFT).with(Mods::CMD) } else { mods });
+                    self.twice = (opens && mods == Mods::NONE).then_some((code, at, now + self.cfg.secs(N::Again)));
                 }
                 Some(_) => {}
             }
@@ -531,6 +555,14 @@ impl Engine {
             Some(GridAct::Back) => drop(h.typed.pop()),
             _ => return !is_function_key(code),
         }
+        true
+    }
+
+    /// The last key of a label once more, right after it clicked a file or a row: that makes it a double click.
+    fn open(&mut self, now: f64, code: u16) -> bool {
+        let Some((_, at, _)) = self.twice.take().filter(|t| t.0 == code && now <= t.2 && self.mods == Mods::NONE) else { return false };
+        self.later(now, 0.0, Act::Press { at, button: Button::Left, clicks: 2, flags: 0 });
+        self.later(now, PRESS, Act::Release { at, button: Button::Left, clicks: 2, flags: 0 });
         true
     }
 
@@ -547,6 +579,9 @@ impl Engine {
         while let Some((_, a)) = self.queue.pop_front_if(|(t, _)| *t <= now) {
             if let Act::Move { to, .. } = &a {
                 self.pointer = *to;
+            }
+            if let Act::Release { .. } = &a {
+                self.hit = self.aimed.take();
             }
             self.out.push(a);
         }
@@ -692,6 +727,7 @@ impl Engine {
         if self.free.as_ref().and_then(|f| f.moving).is_some_and(|last| now - last >= WAIT) {
             self.step(now);
         }
+        self.twice = self.twice.filter(|t| now <= t.2);
         let idle = self.cfg.n(N::OffAfter);
         if self.hints.as_ref().is_some_and(|h| h.marks.is_none() && now - h.since > 2.0) {
             self.hide(); // No answer.
@@ -720,7 +756,8 @@ impl Engine {
         let grid = (self.grid.is_some() || self.hints.is_some()).then_some(now + 0.05);
         let eaten = (!self.eaten.is_empty()).then_some(now + if self.eaten.iter().any(|e| e.seen) { 0.02 } else { 0.5 });
         let swapped = (!self.swapped.is_empty()).then_some(now + 0.5);
-        [queue, free, grid, eaten, swapped].into_iter().flatten().min_by(f64::total_cmp)
+        let twice = self.twice.map(|t| t.2 + 1e-3);
+        [queue, free, grid, eaten, swapped, twice].into_iter().flatten().min_by(f64::total_cmp)
     }
 
     /// Whether macOS is guarding the keyboard. When that begins, releases of keys that are down may never

@@ -2,26 +2,41 @@
 
 use crate::geom::{Point, Rect};
 
+/// Something to click: the part of it that can be seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    pub at: Rect,
+    /// A double click means something here, as it does for files and rows of a list.
+    pub opens: bool,
+}
+impl From<Rect> for Target {
+    fn from(at: Rect) -> Target {
+        Target { at, opens: false }
+    }
+}
+
 /// A label on the screen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub at: Point,
+    pub opens: bool,
     /// Which of the label keys to type.
     pub label: Vec<usize>,
 }
 
-/// Labels for everything found, given as the parts that can be seen, made of `keys` different keys.
-pub fn marks(found: &[Rect], screens: &[Rect], keys: usize) -> Vec<Mark> {
-    let mut kept: Vec<Point> = vec![];
+/// Labels for everything found, made of `keys` different keys.
+pub fn marks<T: Copy + Into<Target>>(found: &[T], screens: &[Rect], keys: usize) -> Vec<Mark> {
+    let mut kept: Vec<(Point, bool)> = vec![];
     for t in found {
-        let at = t.center();
+        let t: Target = (*t).into();
+        let at = t.at.center();
         // A link around a picture, or a button inside a button, is one thing to click.
-        if screens.iter().any(|s| s.contains(at)) && !kept.iter().any(|p| p.far(at) < 6.0) {
-            kept.push(at);
+        if screens.iter().any(|s| s.contains(at)) && !kept.iter().any(|(p, _)| p.far(at) < 6.0) {
+            kept.push((at, t.opens));
         }
     }
     let labels = labels(kept.len(), keys);
-    kept.into_iter().zip(labels).map(|(at, label)| Mark { at, label }).collect()
+    kept.into_iter().zip(labels).map(|((at, opens), label)| Mark { at, opens, label }).collect()
 }
 
 /// `n` labels, as short as they can be, none of which begins with another. Neighbors differ in the

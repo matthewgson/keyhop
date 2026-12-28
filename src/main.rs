@@ -2,6 +2,7 @@
 
 mod above;
 mod app;
+mod board;
 mod config;
 mod ddc;
 mod dials;
@@ -13,6 +14,7 @@ mod hints;
 mod hotkeys;
 mod ipc;
 mod keys;
+mod layer;
 mod levels;
 mod mac;
 mod overlay;
@@ -122,7 +124,8 @@ fn change_keys(what: Option<&str>) -> i32 {
 fn measure(pid: Option<&String>) -> i32 {
     let pid = pid.and_then(|p| p.parse().ok());
     for _ in 0..3 {
-        let r = targets::read(pid.unwrap_or_else(ffi::front_app), pid.is_some());
+        let screens: Vec<_> = ffi::screens().iter().map(|s| s.0).collect();
+        let r = targets::read(pid.unwrap_or_else(ffi::front_app), pid.is_some(), &screens);
         println!("{} targets, {} elements asked, web page {}, {:.1} ms", r.found.len(), r.asked, if r.web { "yes" } else { "no" }, r.took.as_secs_f64() * 1e3);
     }
     0
@@ -142,7 +145,7 @@ fn check(file: Option<&String>) -> i32 {
 /// For checking the looks without anything on screen: `draw FILE.png DISPLAY LETTERS`, `draw FILE.png settings`.
 fn draw(args: &[String]) -> i32 {
     let [file, what, rest @ ..] = args else { return 2 };
-    let (cfg, _) = config::load();
+    let (mut cfg, _) = config::load();
     msg_policy();
     let img = ffi::pooled(|| {
         if what == "settings" {
@@ -162,7 +165,7 @@ fn draw(args: &[String]) -> i32 {
         }
         let screens = ffi::screens();
         if what == "hints" {
-            let r = targets::read(rest.first()?.parse().ok()?, true);
+            let r = targets::read(rest.first()?.parse().ok()?, true, &screens.iter().map(|s| s.0).collect::<Vec<_>>());
             let marks = hints::marks(&r.found, &screens.iter().map(|s| s.0).collect::<Vec<_>>(), cfg.hint_keys.len());
             let t = std::time::Instant::now();
             let mut l = overlay::Labels::new(&cfg, screens[0].1);
@@ -171,15 +174,18 @@ fn draw(args: &[String]) -> i32 {
             l.typed(&marks, &rest.get(1).map_or("", String::as_str).chars().filter_map(|c| cfg.hint_keys.iter().position(|k| k.0 == c)).collect::<Vec<_>>());
             return Some(l.snapshot(screens[0].0, screens[0].1, &r.found, [0.93, 0.94, 0.95, 1.0]));
         }
-        let (frame, scale) = *screens.get(what.parse::<usize>().ok()?)?;
+        // `1` or `1:steps`.
+        let (display, grid) = what.split_once(':').unwrap_or((what, ""));
+        cfg.which = config::GRIDS.iter().position(|g| g.0 == grid).unwrap_or(0);
+        let (frame, scale) = *screens.get(display.parse::<usize>().ok()?)?;
         let t = std::time::Instant::now();
-        let b = overlay::Board::new(&cfg, frame, scale);
+        let b = board::Board::new(&cfg, frame, scale);
         eprintln!("{} x {} at {scale}: made in {:?}", frame.w, frame.h, t.elapsed());
         let mut path = vec![];
-        for (c, l) in rest.first().map_or("", String::as_str).chars().zip(&cfg.levels) {
-            path.push(l.keys.iter().position(|k| k.0 == c.to_ascii_uppercase())?);
+        for (c, l) in rest.first().map_or("", String::as_str).chars().zip(cfg.levels()) {
+            path.push(l.pick(|k| k.0 == c.to_ascii_uppercase())?);
         }
-        let cell = path.iter().zip(&cfg.levels).fold(frame, |r, (i, l)| r.cell(l.cols, l.rows, *i));
+        let cell = path.iter().zip(cfg.levels()).fold(frame, |r, (i, l)| r.cell(l.cols, l.rows, *i));
         let back = if rest.get(1).is_some_and(|b| b == "light") { [0.97, 0.97, 0.97, 1.0] } else { [0.12, 0.13, 0.16, 1.0] };
         Some(b.snapshot(&cfg, &path, (!path.is_empty()).then(|| cell.center()), scale, back))
     });

@@ -18,6 +18,17 @@ pub fn code(name: &str) -> Option<u16> {
     NAMES.iter().find(|(k, _)| *k == n).map(|(_, c)| *c)
 }
 
+/// Which finger column of the keyboard a letter key is in, 0 to 9 from left to right.
+pub fn column(code: u16) -> Option<usize> {
+    place(code).map(|p| p.0)
+}
+
+/// The column and the row of a letter key.
+pub fn place(code: u16) -> Option<(usize, usize)> {
+    const ROWS: [[u16; 10]; 3] = [[12, 13, 14, 15, 17, 16, 32, 34, 31, 35], [0, 1, 2, 3, 5, 4, 38, 40, 37, 41], [6, 7, 8, 9, 11, 45, 46, 43, 47, 44]];
+    ROWS.iter().enumerate().find_map(|(y, r)| r.iter().position(|c| *c == code).map(|x| (x, y)))
+}
+
 pub fn name_of(code: u16) -> &'static str {
     NAMES.iter().find(|(_, c)| *c == code).map_or("", |(n, _)| n)
 }

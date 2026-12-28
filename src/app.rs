@@ -4,12 +4,13 @@
 //! mode are on, a tap in front of all apps hears every key and can take it away before anyone sees it.
 //! macOS hides keys from taps while a password field guards the keyboard; see `focus.rs` for that.
 
-use crate::config::{self, Config, KEYS, Knob, N, NUMS};
+use crate::config::{self, Config, GRIDS, KEYS, Knob, N, NUMS};
 use crate::dials::{Dial, Outcome};
 use crate::engine::{Act, Button, Engine};
 use crate::ffi::{self, Frames, Id, Mouse, NIL, Source, Tap, Timer, msg, name};
 use crate::focus::Focus;
 use crate::geom::{Point, Rect, pt};
+use crate::hints::Target;
 use crate::hotkeys::{Combo, HotKeys};
 use crate::ipc::{self, Reply};
 use crate::keys::{self, Mods, Trigger, carbon, is_function_key, own_flags};
@@ -30,7 +31,7 @@ pub enum Event {
     Cli { args: Vec<String>, reply: mpsc::Sender<Reply> },
     Stop,
     /// What can be clicked, for the `Act::Look` of this number.
-    Targets(u32, Vec<Rect>),
+    Targets(u32, Vec<Target>),
     /// Volume or brightness has changed, or could not be.
     Level(Outcome),
 }
@@ -96,6 +97,8 @@ impl Detour {
 struct App {
     engine: Engine,
     overlay: Overlay,
+    /// The grid in use, as `last_grid` has it.
+    which: usize,
     mouse: Mouse,
     hot: HotKeys,
     held: Vec<Combo>,
@@ -143,6 +146,8 @@ struct App {
     dim_at: Vec<f64>,
     /// When the sign for volume or brightness goes, and whether it is fading already.
     sign_until: Option<(f64, bool)>,
+    /// When the ring of the grid's last click is over.
+    hit_until: Option<f64>,
     /// When to look at the keyboards again, as some have come or gone.
     remap_at: Vec<f64>,
     /// For tests: say what would happen instead of doing it.
@@ -535,9 +540,16 @@ fn changed_at() -> Option<SystemTime> {
 }
 
 fn load() -> Config {
-    let (c, wrong) = config::load();
+    let (mut c, wrong) = config::load();
     wrong.iter().for_each(|w| eprintln!("keyhop: {w}"));
+    let last = std::fs::read_to_string(last_grid()).unwrap_or_default();
+    c.which = GRIDS.iter().position(|g| g.0 == last.trim()).unwrap_or(0);
     c
+}
+
+/// Where the name of the grid that was used last is.
+fn last_grid() -> std::path::PathBuf {
+    ipc::dir().join("grid")
 }
 
 impl App {
@@ -550,6 +562,7 @@ impl App {
         taps.1.enable(false);
         Ok(App {
             overlay: Overlay::new(&cfg, &s),
+            which: cfg.which,
             engine: Engine::new(cfg, s.iter().map(|x| x.0).collect()),
             mouse: Mouse::new(),
             hot: HotKeys::new(),
@@ -583,6 +596,7 @@ impl App {
             // A picture that was dimmed before is dimmed again.
             dim_at: vec![0.0],
             sign_until: None,
+            hit_until: None,
             remap_at: vec![0.0],
             dry: std::env::var_os("KEYHOP_DRY").is_some(),
             show: std::env::var("KEYHOP_DRY").is_ok_and(|v| v == "show") || std::env::var_os("KEYHOP_DRY").is_none(),
@@ -828,8 +842,21 @@ impl App {
             self.listening = !self.listening;
             self.taps.iter().for_each(|t| t.1.enable(self.listening));
         }
+        let hit = self.engine.hit();
+        if self.which != self.engine.cfg.which {
+            self.which = self.engine.cfg.which;
+            if let Err(e) = std::fs::write(last_grid(), GRIDS[self.which].0) {
+                eprintln!("keyhop: which grid it is was not saved: {e}");
+            }
+        }
         if self.show {
             self.overlay.show(&self.engine.cfg, self.engine.view(), self.engine.marks(), self.engine.pointer());
+            if let Some((at, button)) = hit {
+                self.hit_until = self.overlay.hit(&self.engine.cfg, at, button).map(|s| now + s);
+            } else if self.hit_until.is_some_and(|t| t <= now) {
+                self.hit_until = None;
+                self.overlay.hit_over();
+            }
         }
         self.claim();
         let on = self.engine.active();
@@ -855,7 +882,7 @@ impl App {
         };
         let remap = self.remap_at.iter().copied().min_by(f64::total_cmp);
         let dim = self.dim_at.iter().copied().min_by(f64::total_cmp);
-        let more = [dim, self.held_knob.map(|h| h.2), self.sign_until.map(|s| s.0)];
+        let more = [dim, self.held_knob.map(|h| h.2), self.sign_until.map(|s| s.0), self.hit_until];
         let next = [self.engine.next(now), watch, focus, remap, self.save_at, self.redraw_at].into_iter().chain(more).flatten().min_by(f64::total_cmp);
         self.timer.fire_in(next.map(|t| t - now));
     }
@@ -933,7 +960,7 @@ impl App {
             if let Act::Look(ask) = a {
                 // Three places: two keys make labels of one and of two letters.
                 let at = |x| Rect::new(x, 100.0, 50.0, 20.0);
-                post(Event::Targets(ask, vec![at(100.0), at(200.0), at(300.0)]));
+                post(Event::Targets(ask, vec![at(100.0).into(), at(200.0).into(), at(300.0).into()]));
             }
             return;
         }
@@ -961,9 +988,9 @@ impl App {
             Act::Key { code, flags } => ffi::press(code, flags),
             Act::Beep => ffi::beep(),
             Act::Look(ask) => {
-                let front = ffi::front_app();
+                let (front, screens) = (ffi::front_app(), self.engine.screens().to_vec());
                 let read = move || {
-                    let r = ffi::pooled(|| targets::read(front, false));
+                    let r = ffi::pooled(|| targets::read(front, false, &screens));
                     if r.took > Duration::from_millis(250) {
                         eprintln!("keyhop: finding {} hints took {:?} ({} elements asked)", r.found.len(), r.took, r.asked);
                     }
@@ -1017,6 +1044,7 @@ impl App {
         self.frames = Frames::new(frame);
         self.dim_soon();
         self.sign_until = None;
+        self.hit_until = None;
     }
 
     /// A setting changes now, and in the file once it has stayed the same for a moment.

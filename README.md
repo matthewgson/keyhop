@@ -33,14 +33,24 @@ This is a first release, tested only on macOS 26 with a US keyboard layout. It n
 | Press | For |
 |---|---|
 | tap left <kbd>⌘</kbd> | **the grid**: any place on the screen, in three keys |
-| tap left <kbd>⌘</kbd> twice | **hints**: a label on everything that can be clicked in the front window |
+| tap left <kbd>⌘</kbd> twice | **hints**: a label on everything that can be clicked in the front window, or on the desktop's files and folders if there is none |
 | tap right <kbd>⌥</kbd> | **free mode**: move, drag and scroll |
 
 A tap is the key alone, pressed and let go of. ⌘C and the like stay as they are.
 
-**The grid.** Type the column, the row and the small cell. The last key clicks. <kbd>Space</kbd> clicks in the middle of what you have typed so far, which is often enough for a button. With right <kbd>⌥</kbd> held, it is a right click. <kbd>Esc</kbd> after two keys moves the pointer there without a click. <kbd>⌫</kbd> takes a key back. With several displays, a tap on the left or right <kbd>⇧</kbd> goes to the next one.
+**The grid.** Type the two letters of the box over your target, then a place inside it. The last key clicks. <kbd>Space</kbd> clicks in the middle of what you have typed so far, which is often enough for a button. With right <kbd>⌥</kbd> held, it is a right click. <kbd>Esc</kbd> after two keys moves the pointer there without a click. <kbd>⌫</kbd> takes a key back. With several displays, a tap on the left or right <kbd>⇧</kbd> goes to the next one.
 
-**Hints.** Type a label to click it. With <kbd>⇧</kbd> held, a link opens in a new tab. A beep means that there is nothing to click, or that the app did not answer. Open menus, the menu bar and the Dock have no hints; the grid reaches them.
+There are three grids, about equally exact. <kbd>⇥</kbd> goes from one to the next while a grid is open, and Keyhop remembers which one you used last:
+
+| | First key | Second key | Third key |
+|---|---|---|---|
+| **Columns** | the column, on the home row | the row | a place in the box, as on the keyboard |
+| **Steps** | a block, where the key is on the keyboard | one of nine steps down, with either hand | a place in the box, as on the keyboard |
+| **Stairs** | a block, where the key is on the keyboard | a line; the letters go down like stairs, each at its finger | left to right on the home row |
+
+The screen below gets a little darker. After each key, everything around what you have picked gets darker still, brackets close in on it, and the letters for the next key pop up inside. A small ring shows where the click went. None of this delays a key: type as fast as you like. `effects = 0` under `[look]` turns the movements off, and `dim` says how dark the screen gets. *Reduce motion* in macOS also turns the movements off, unless your settings say how long they should take.
+
+**Hints.** Type a label to click it. With <kbd>⇧</kbd> held, a link opens in a new tab. For files, folders and rows of a list, press the label's last key once more right away: a double click, which opens them. A beep means that there is nothing to click, or that the app did not answer. Open menus, the menu bar and the Dock have no hints; the grid reaches them. On the desktop, what is behind a window has none either.
 
 **Free mode.** An orange ring around the pointer shows that it is on.
 
@@ -62,7 +72,7 @@ Every key above can be another one, and speeds, timing and looks have sliders. `
 
 <img src="docs/settings.png" width="620" alt="The settings window: sliders on the left, a text field for every key on the right">
 
-It writes to `~/.config/keyhop/keyhop.toml`, where you can also change colors, the font and the shape of the grid. That file needs only what differs from [the built-in settings](config/keyhop.toml), which explain themselves. For example, arrow keys instead of `H` `J` `K` `L`, and the grid on ⌃⌥G as well:
+It writes to `~/.config/keyhop/keyhop.toml`, where you can also change colors, the font and the [shape of the grid](#another-grid). That file needs only what differs from [the built-in settings](config/keyhop.toml), which explain themselves. For example, arrow keys instead of `H` `J` `K` `L`, and the grid on ⌃⌥G as well:
 
 ```toml
 [start]
@@ -76,6 +86,17 @@ right = 'right'
 ```
 
 A saved change counts the next time you open something. `keyhop check-config` finds mistakes.
+
+### Another grid
+
+Each key divides what the one before it has picked, and you choose how. The three grids are `[grid]`, `[grid.steps]` and `[grid.stairs]`, and you can change any of them. For example, rows from A at the top to Z at the bottom for the columns:
+
+```toml
+[grid]
+second = { cols = 1, rows = 26, keys = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' }
+```
+
+With twice as many letters as cells, two share each cell: 18 letters for 9 steps give every step a key for either hand. A `fourth` level is possible, too. That is what it takes if every key should be exactly where it is on the keyboard, because three rows of keys, three times, divide the height of a screen by only 27. A color belongs to a finger, wherever its key is.
 
 ## Keys that become others
 
@@ -148,7 +169,7 @@ Measured on an M2 Max with a 2560 × 1440 display at 60 Hz:
 | From the tap to the grid on the screen | 33 ms, two pictures of the display |
 | From the last key to the click | 10 ms |
 | From the double tap to the hints | 47 ms |
-| Memory | 33 MB, most of it the grid, ready to show |
+| Memory | 39 to 50 MB depending on the grid, which is ready to show |
 | Processor, in the first 37 minutes | 1.3 seconds in all |
 
 `keyhop targets` measures how fast an app answers with its buttons and links.
