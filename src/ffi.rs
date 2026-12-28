@@ -170,6 +170,20 @@ macro_rules! name {
 }
 pub(crate) use name;
 
+unsafe extern "C" {
+    pub fn dlopen(path: *const c_char, mode: i32) -> Id;
+    pub fn dlsym(library: isize, name: *const c_char) -> Id;
+}
+/// A function of a library of macOS, if it is there.
+macro_rules! find {
+    ($library:expr, $name:expr, $kind:ty) => {{
+        let f = unsafe { $crate::ffi::dlsym($crate::ffi::dlopen(std::ffi::CStr::as_ptr($library), 1) as isize, std::ffi::CStr::as_ptr($name)) };
+        // The `transmute` of a null pointer to a function would be wrong.
+        if f.is_null() { None } else { Some(unsafe { std::mem::transmute::<$crate::ffi::Id, $kind>(f) }) }
+    }};
+}
+pub(crate) use find;
+
 pub fn dictionary(pairs: &[(Id, Id)]) -> Cf {
     let (k, v): (Vec<Id>, Vec<Id>) = pairs.iter().copied().unzip();
     let made = unsafe { CFDictionaryCreate(NIL, k.as_ptr(), v.as_ptr(), k.len() as isize, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks) };

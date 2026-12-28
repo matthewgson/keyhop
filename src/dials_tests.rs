@@ -24,6 +24,9 @@ struct Desk {
     /// Displays that keep their colors, whatever they are told.
     stubborn: Vec<u32>,
     speaker: Option<Speaker>,
+    /// What is left of the sound of each output that is made quieter, and why that may not be possible.
+    soft: HashMap<String, f64>,
+    loud: Option<Loud>,
     file: Rc<RefCell<String>>,
 }
 
@@ -44,6 +47,8 @@ impl Desk {
             tables: displays.iter().map(|d| (d.id, FRESH_TABLE.to_vec())).collect(),
             stubborn: vec![],
             speaker: None,
+            soft: HashMap::new(),
+            loud: None,
             file: Rc::default(),
             displays,
         }
@@ -106,6 +111,17 @@ impl World for Desk {
     fn set_muted(&mut self, _: u32, on: bool) -> bool {
         self.speaker.as_mut().unwrap().muted = on;
         true
+    }
+    fn soften(&mut self, uid: &str, v: Option<f64>) -> Result<(), Loud> {
+        match (v, self.loud) {
+            (None, _) => drop(self.soft.remove(uid)),
+            (Some(_), Some(e)) => return Err(e),
+            (Some(v), None) => drop(self.soft.insert(uid.into(), v)),
+        }
+        Ok(())
+    }
+    fn rest(&mut self) -> bool {
+        !self.soft.is_empty()
     }
     fn remembered(&mut self) -> String {
         self.file.borrow().clone()
@@ -227,7 +243,7 @@ fn a_monitor_that_refuses_is_asked_once_in_its_life() {
         press(&mut d, Dial::Brightness, DOWN);
         d.w.time += 3.0;
         let o = press(&mut d, Dial::Volume, DOWN);
-        assert_eq!(o.level, Err("Stubborn does not let the Mac change its volume.".into()));
+        assert!(o.level.is_ok(), "the sound gets quieter before it gets there");
         d.changed();
         d.idle();
     }
@@ -235,7 +251,7 @@ fn a_monitor_that_refuses_is_asked_once_in_its_life() {
     assert_eq!(d.w.monitors["key-Stubborn"].writes, 1);
     // Also after Keyhop was started again. Then the picture comes back as dark as it was.
     let file = d.w.file.clone();
-    assert_eq!(*file.borrow(), "key-Stubborn\trefuses\t0.0000\n");
+    assert_eq!(*file.borrow(), "key-Stubborn\trefuses\t0.0000\nsound\t0.0000\ton\tUID-Stubborn-1\n");
     let mut w = d.w;
     w.tables.insert(1, FRESH_TABLE.to_vec());
     let mut d = Dials::new(w);
@@ -443,7 +459,8 @@ fn volume_of_a_monitor_that_cannot_mute() {
     // A monitor that has no volume at all.
     let m = Monitor::with(&[(BRIGHTNESS, 75, 100)]);
     let mut d = Dials::new(Desk::new(&["Dell"]).plug("Dell", m).plays("UID-Dell-7", None));
-    assert!(press(&mut d, Dial::Volume, UP).level.is_err());
+    d.w.loud = Some(Loud::Failed);
+    assert_eq!(press(&mut d, Dial::Volume, DOWN).level, Err("macOS does not change the volume of Sound.".into()));
     assert_eq!(level(&mut d, Dial::Brightness, DOWN), 0.6875, "but it has brightness");
 }
 
@@ -482,6 +499,68 @@ fn a_dimmed_picture_keeps_its_colors() {
     }
 }
 
+
+#[test]
+fn an_output_without_volume_gets_quieter_sound() {
+    const UID: &str = "UID-Wall-1";
+    let mut d = Dials::new(Desk::new(&["Mac", "Wall"]).plays(UID, None));
+    d.step = 1.0;
+    let left = |d: &Dials<Desk>| d.w.soft.get(UID).copied();
+    // Louder than everything there is nothing, and for that nobody needs to be asked.
+    d.w.loud = Some(Loud::Asking);
+    assert_eq!((level(&mut d, Dial::Volume, UP), left(&d)), (1.0, None));
+    let o = press(&mut d, Dial::Volume, DOWN);
+    assert_eq!((o.level, left(&d)), (Err("Click Allow in macOS's question, then try again.".into()), None));
+    d.w.loud = Some(Loud::Forbidden);
+    let o = press(&mut d, Dial::Volume, Turn::Mute);
+    assert_eq!((o.level.unwrap_err().contains("Allow Keyhop in System Settings"), o.muted), (true, false));
+    assert_eq!((level(&mut d, Dial::Volume, Turn::Ask), d.w.file.borrow().as_str(), d.waiting()), (1.0, "", false));
+    // Allowed.
+    d.w.loud = None;
+    for i in 1..=30 {
+        assert!((level(&mut d, Dial::Volume, DOWN) - (1.0 - f64::from(i) / 100.0)).abs() < 1e-9);
+    }
+    assert!((left(&d).unwrap() - 0.7).abs() < 1e-9 && d.waiting());
+    let o = press(&mut d, Dial::Volume, Turn::Mute);
+    assert_eq!((o.muted, left(&d)), (true, Some(0.0)));
+    assert!(press(&mut d, Dial::Volume, Turn::Ask).muted);
+    assert_eq!(*d.w.file.borrow(), "sound\t0.7000\tmuted\tUID-Wall-1\n");
+    let o = press(&mut d, Dial::Volume, Turn::Mute);
+    assert!(!o.muted && (left(&d).unwrap() - 0.7).abs() < 1e-9);
+    // A louder key ends a mute, too.
+    press(&mut d, Dial::Volume, Turn::Mute);
+    let o = press(&mut d, Dial::Volume, UP);
+    assert!(!o.muted && (left(&d).unwrap() - 0.71).abs() < 1e-9);
+    // After a restart, and when the monitor comes back, it is as quiet as it was.
+    let mut w = d.w;
+    w.soft.clear();
+    assert!(Dials::<Desk>::has_work(&w.file.borrow()));
+    let mut d = Dials::new(w);
+    assert!(!d.waiting());
+    d.changed();
+    assert!((left(&d).unwrap() - 0.71).abs() < 1e-9 && d.waiting());
+    // The Mac's own speakers are not touched by that, and the monitor stays quiet meanwhile.
+    d.w.speaker = Some(Speaker { uid: "Built-in", volume: Some(0.5), muted: false, rounds: |v| v });
+    assert_eq!((level(&mut d, Dial::Volume, UP), d.w.soft.len()), (0.5625, 1));
+    // At full volume, the sound goes its own way again.
+    d.w.speaker = Some(Speaker { uid: UID, volume: None, muted: false, rounds: |v| v });
+    assert_eq!((level(&mut d, Dial::Volume, Turn::To(1.0)), left(&d)), (1.0, None));
+    d.idle();
+    assert!(!d.waiting() && d.w.file.borrow().is_empty() && !Dials::<Desk>::has_work(&d.w.file.borrow()));
+}
+
+#[test]
+fn a_monitor_that_listens_again_is_not_quieted_twice() {
+    let mut d = Dials::new(Desk::new(&["Dell"]).plug("Dell", Monitor { lost: |_| true, ..dell() }).plays("UID-Dell-7", None));
+    assert_eq!((level(&mut d, Dial::Volume, DOWN), d.w.soft.len()), (0.9375, 1));
+    d.w.time += 20.0;
+    d.idle();
+    d.w.monitors.insert("key-Dell".into(), dell());
+    d.w.displays[0].link += 1;
+    d.changed();
+    assert_eq!((level(&mut d, Dial::Volume, DOWN), d.w.soft.len()), (0.25, 0));
+    assert!(!d.w.file.borrow().contains("sound"));
+}
 #[test]
 fn what_cannot_be_changed_says_so() {
     let mut w = Desk::new(&["Wall"]);
@@ -490,7 +569,7 @@ fn what_cannot_be_changed_says_so() {
     assert_eq!(press(&mut d, Dial::Brightness, DOWN).level, Err("The brightness of Wall cannot be changed from here.".into()));
     assert_eq!((press(&mut d, Dial::Volume, DOWN).level, d.w.file.borrow().as_str()), (Err("There is nothing to play sound.".into()), ""));
     let mut d = Dials::new(Desk::new(&["Mac"]).plays("Several", None));
-    assert_eq!(press(&mut d, Dial::Volume, DOWN).level, Err("Sound has no volume that can be changed.".into()));
+    assert_eq!(level(&mut d, Dial::Volume, DOWN), 0.9375, "any output, not only a monitor's");
     let mut d = Dials::new(Desk::new(&[]));
     assert!(press(&mut d, Dial::Brightness, DOWN).level.is_err() && press(&mut d, Dial::Volume, DOWN).level.is_err());
     d.changed();

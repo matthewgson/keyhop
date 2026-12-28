@@ -18,6 +18,7 @@ mod mac;
 mod overlay;
 mod remap;
 mod settings;
+mod sound;
 mod targets;
 mod toml;
 
@@ -154,8 +155,9 @@ fn draw(args: &[String]) -> i32 {
         }
         if what == "levels" {
             let sign = |bright, level, muted| overlay::Sign { bright, level, muted };
-            let no = "This monitor does not let the Mac change its volume.";
-            let some = [(true, Ok(0.0), false), (true, Ok(0.6875), false), (true, Ok(1.0), false), (false, Ok(0.0625), false), (false, Ok(0.5), false), (false, Ok(1.0), false), (false, Ok(0.5), true), (false, Err(no), false)];
+            let ask = "Click Allow in macOS's question, then try again.";
+            let no = "Allow Keyhop in System Settings: Privacy & Security, System Audio Recording.";
+            let some = [(true, Ok(0.0), false), (true, Ok(0.6875), false), (true, Ok(1.0), false), (false, Ok(0.0625), false), (false, Ok(0.5), false), (false, Ok(1.0), false), (false, Ok(0.5), true), (false, Err(ask), false), (false, Err(no), false)];
             return Some(overlay::Gauge::snapshot(&cfg, &some.map(|(b, l, m)| sign(b, l, m))));
         }
         let screens = ffi::screens();

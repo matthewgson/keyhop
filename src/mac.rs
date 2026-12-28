@@ -4,17 +4,14 @@
 //! up by name: if a later macOS drops them, monitors get a darker picture instead, which is public.
 
 use crate::ddc::Wire;
-use crate::dials::{Display, Output, Table, World};
-use crate::ffi::{self, Cf, Id, NIL, cfstr, items, name, number, value};
+use crate::dials::{Display, Loud, Output, Table, World};
+use crate::ffi::{self, Cf, Id, NIL, cfstr, find, items, name, number, value};
 use crate::geom::{Point, Rect};
+use crate::sound::{self, Address, EVERYWHERE, OUTPUT, Quiet, SYSTEM, State, code};
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
-use std::ptr::null;
 use std::time::Duration;
-
-/// An address in CoreAudio: what, whose, and which channel.
-type Address = [u32; 3];
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -41,34 +38,13 @@ unsafe extern "C" {
     fn IORegistryEntryGetRegistryEntryID(e: u32, id: *mut u64) -> i32;
     fn IORegistryEntryCreateCFProperty(e: u32, key: Id, a: Id, options: u32) -> Id;
 }
-#[link(name = "CoreAudio", kind = "framework")]
-unsafe extern "C" {
-    fn AudioObjectHasProperty(o: u32, a: *const Address) -> u8;
-    fn AudioObjectIsPropertySettable(o: u32, a: *const Address, out: *mut u8) -> i32;
-    fn AudioObjectGetPropertyData(o: u32, a: *const Address, nq: u32, q: *const c_void, size: *mut u32, out: *mut c_void) -> i32;
-    fn AudioObjectSetPropertyData(o: u32, a: *const Address, nq: u32, q: *const c_void, size: u32, v: *const c_void) -> i32;
-}
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFDictionaryGetCount(d: Id) -> isize;
     fn CFDictionaryGetKeysAndValues(d: Id, k: *mut Id, v: *mut Id);
 }
-unsafe extern "C" {
-    fn dlopen(path: *const c_char, mode: i32) -> Id;
-    fn dlsym(library: isize, name: *const c_char) -> Id;
-}
 
 const PLANE: &CStr = c"IOService";
-
-/// A function of a library of macOS, if it is there.
-macro_rules! find {
-    ($library:expr, $name:expr, $kind:ty) => {{
-        let f = unsafe { dlsym(dlopen(CStr::as_ptr($library), 1) as isize, CStr::as_ptr($name)) };
-        // The `transmute` of a null pointer to a function would be wrong.
-        if f.is_null() { None } else { Some(unsafe { std::mem::transmute::<Id, $kind>(f) }) }
-    }};
-}
-
 const DISPLAY_SERVICES: &CStr = c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices";
 const CORE_DISPLAY: &CStr = c"/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay";
 const IOKIT: &CStr = c"/System/Library/Frameworks/IOKit.framework/IOKit";
@@ -183,26 +159,9 @@ impl Wire for Cable {
 
 // --- Sound ----------------------------------------------------------------------------------
 
-const fn code(c: &[u8; 4]) -> u32 {
-    u32::from_be_bytes(*c)
-}
-const EVERYWHERE: u32 = code(b"glob");
-const OUTPUT: u32 = code(b"outp");
-
-fn sound<T: Copy>(object: u32, a: &Address, mut v: T) -> Option<T> {
-    let mut size = size_of::<T>() as u32;
-    let there = unsafe { AudioObjectHasProperty(object, a) != 0 };
-    (there && unsafe { AudioObjectGetPropertyData(object, a, 0, null(), &mut size, (&raw mut v).cast()) } == 0).then_some(v)
-}
-fn set_sound<T: Copy>(object: u32, a: &Address, v: T) -> bool {
-    unsafe { AudioObjectSetPropertyData(object, a, 0, null(), size_of::<T>() as u32, (&raw const v).cast()) == 0 }
-}
 /// The volume that can be changed: that of all channels together, or else that of the first two.
 fn volumes(output: u32) -> Vec<Address> {
-    let can = |a: &Address| {
-        let mut yes = 0;
-        unsafe { AudioObjectHasProperty(output, a) != 0 && AudioObjectIsPropertySettable(output, a, &mut yes) == 0 && yes != 0 }
-    };
+    let can = |a: &Address| sound::settable(output, a);
     let whole = [[code(b"vmvc"), OUTPUT, 0], [code(b"volm"), OUTPUT, 0]].into_iter().find(can);
     whole.map_or_else(|| [1, 2].map(|c| [code(b"volm"), OUTPUT, c]).into_iter().filter(can).collect(), |a| vec![a])
 }
@@ -219,11 +178,14 @@ pub struct Mac {
     /// In tests: what was set, instead of setting it.
     pretend: Option<HashMap<String, f64>>,
     pictures: HashMap<u32, Table>,
+    /// Outputs that are made quieter, and how often and when that failed for others. By `uid`.
+    quiet: HashMap<String, Quiet>,
+    failed: HashMap<String, (u32, f64)>,
 }
 
 impl Mac {
     pub fn new(file: PathBuf, dry: bool) -> Mac {
-        Mac { private: Private::new(), cables: HashMap::new(), file, pretend: dry.then(HashMap::new), pictures: HashMap::new() }
+        Mac { private: Private::new(), cables: HashMap::new(), file, pretend: dry.then(HashMap::new), pictures: HashMap::new(), quiet: HashMap::new(), failed: HashMap::new() }
     }
     /// In a test, say what would be set and act as if. True if that is so.
     fn pretended(&mut self, what: String, v: f64) -> bool {
@@ -237,6 +199,23 @@ impl Mac {
     }
     fn about(&self, d: u32) -> Option<Cf> {
         Cf::own(unsafe { self.private.about?(d) })
+    }
+    /// The new one runs before the old one ends, or the sound would be at full volume in between. If there is none, it
+    /// is better at full volume than gone.
+    fn replace(&mut self, uid: &str, new: Result<Quiet, Loud>) -> Result<(), Loud> {
+        match new {
+            Ok(q) => drop((self.failed.remove(uid), self.quiet.insert(uid.into(), q))),
+            Err(e) => {
+                eprintln!("keyhop: the sound of an output cannot be made quieter: {e:?}");
+                self.quiet.remove(uid);
+                if e == Loud::Failed {
+                    let times = self.failed.get(uid).map_or(0, |f| f.0 + 1);
+                    self.failed.insert(uid.into(), (times, ffi::now()));
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -330,6 +309,8 @@ impl World for Mac {
     }
     fn close_wires(&mut self) {
         self.cables.clear();
+        self.quiet.values_mut().for_each(Quiet::doubt);
+        self.failed.clear();
     }
 
     fn table(&mut self, d: u32) -> Option<Table> {
@@ -353,26 +334,59 @@ impl World for Mac {
     }
 
     fn output(&mut self) -> Option<Output> {
-        let id = sound(1, &[code(b"dOut"), EVERYWHERE, 0], 0u32).filter(|d| *d != 0)?;
-        let says = |what| sound(id, &[code(what), EVERYWHERE, 0], NIL).and_then(Cf::own).and_then(|s| ffi::string(s.id())).unwrap_or_default();
+        let id = sound::get(SYSTEM, &[code(b"dOut"), EVERYWHERE, 0], 0u32).filter(|d| *d != 0)?;
+        let says = |what| sound::get(id, &[code(what), EVERYWHERE, 0], NIL).and_then(Cf::own).and_then(|s| ffi::string(s.id())).unwrap_or_default();
         Some(Output { id, name: says(b"lnam"), uid: says(b"uid ") })
     }
     fn volume(&mut self, o: u32) -> Option<f64> {
         let can = volumes(o);
-        let v = sound(o, can.first()?, 0f32)?;
+        let v = sound::get(o, can.first()?, 0f32)?;
         Some(self.pretends(&format!("volume {o}")).unwrap_or(v.into()))
     }
     fn set_volume(&mut self, o: u32, v: f64) -> bool {
         // Every channel, also if one of them does not work.
-        self.pretended(format!("volume {o}"), v) || volumes(o).iter().filter(|a| set_sound(o, a, v as f32)).count() > 0
+        self.pretended(format!("volume {o}"), v) || volumes(o).iter().filter(|a| sound::set(o, a, v as f32)).count() > 0
     }
     fn muted(&mut self, o: u32) -> bool {
-        self.pretends(&format!("mute {o}")).map_or_else(|| sound(o, &MUTE, 0u32) == Some(1), |v| v == 1.0)
+        self.pretends(&format!("mute {o}")).map_or_else(|| sound::get(o, &MUTE, 0u32) == Some(1), |v| v == 1.0)
     }
     fn set_muted(&mut self, o: u32, on: bool) -> bool {
-        self.pretended(format!("mute {o}"), f64::from(u8::from(on))) || set_sound(o, &MUTE, u32::from(on))
+        self.pretended(format!("mute {o}"), f64::from(u8::from(on))) || sound::set(o, &MUTE, u32::from(on))
     }
 
+    fn soften(&mut self, uid: &str, v: Option<f64>) -> Result<(), Loud> {
+        if self.pretended(format!("sound {uid}"), v.unwrap_or(1.0)) {
+            return Ok(());
+        }
+        if v.is_some() {
+            sound::listen();
+        }
+        // One that is gone keeps its volume for when it comes back.
+        let Some(v) = v.filter(|_| sound::with_uid(uid).is_some()) else {
+            self.quiet.remove(uid);
+            return Ok(());
+        };
+        if let Some(q) = self.quiet.get_mut(uid)
+            && q.fits()
+        {
+            q.set(v);
+            return Ok(());
+        }
+        // Trying interrupts the sound, and makes a device, which is reported as a change, which is a reason to try again.
+        if self.failed.get(uid).is_some_and(|f| ffi::now() - f.1 < f64::from(1 << f.0.min(10)) - 0.1) {
+            return Err(Loud::Failed);
+        }
+        self.replace(uid, Quiet::new(uid, v))
+    }
+    fn rest(&mut self) -> bool {
+        let now = ffi::now();
+        let all: Vec<_> = self.quiet.iter_mut().map(|(uid, q)| (uid.clone(), q.check(now))).collect();
+        for (uid, _) in all.iter().filter(|a| a.1 == State::Broken) {
+            let new = self.quiet[uid].anew();
+            let _ = self.replace(uid, new);
+        }
+        all.iter().any(|a| a.1 != State::Waiting)
+    }
     fn remembered(&mut self) -> String {
         std::fs::read_to_string(&self.file).unwrap_or_default()
     }

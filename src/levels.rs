@@ -24,6 +24,8 @@ pub enum Job {
     },
     /// Displays came or went, or the Mac woke up.
     Changed,
+    /// A sound output came or went, or somebody began to play something.
+    Sound,
     List(Sender<Reply>),
     AskAgain(Sender<Reply>),
 }
@@ -61,6 +63,8 @@ pub fn percent(v: f64) -> String {
 
 pub fn start(dry: bool) -> Sender<Job> {
     let (tx, rx) = channel();
+    let to = tx.clone();
+    crate::sound::on_change(move || drop(to.send(Job::Sound)));
     let work = move || work(&rx, dry);
     std::thread::Builder::new().name("levels".into()).stack_size(256 << 10).spawn(work).expect("a thread");
     tx
@@ -98,7 +102,7 @@ fn work(rx: &Receiver<Job>, dry: bool) {
         queue.extend(rx.try_iter());
         let Some(job) = queue.pop_front() else { continue };
         let job = together(job, &mut queue);
-        if dials.is_none() && matches!(job, Job::Changed) && !std::fs::read_to_string(&file).is_ok_and(|t| Dials::<Mac>::is_dimmed(&t)) {
+        if dials.is_none() && matches!(job, Job::Changed) && !std::fs::read_to_string(&file).is_ok_and(|t| Dials::<Mac>::has_work(&t)) {
             continue;
         }
         let d = dials.get_or_insert_with(|| Dials::new(Mac::new(file.clone(), dry)));
@@ -109,6 +113,7 @@ fn work(rx: &Receiver<Job>, dry: bool) {
 fn one(d: &mut Dials<Mac>, job: Job) {
     match job {
         Job::Changed => d.changed(),
+        Job::Sound => d.resound(),
         Job::List(r) => drop(r.send(Ok(d.list()))),
         Job::AskAgain(r) => {
             d.ask_again();

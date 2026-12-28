@@ -186,7 +186,7 @@ fn really_the_volume() {
     let mut m = mac(false);
     let used = m.output().map_or(0, |o| o.id);
     let a = [code(b"dev#"), EVERYWHERE, 0];
-    let list = sound(1, &a, [0u32; 64]).unwrap();
+    let list = sound::get(1, &a, [0u32; 64]).unwrap();
     for o in list.into_iter().filter(|o| *o != 0 && *o != used) {
         let Some(before) = m.volume(o) else { continue };
         let muted = m.muted(o);

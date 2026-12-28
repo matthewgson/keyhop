@@ -12,5 +12,6 @@
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAudioCaptureUsageDescription</key><string>To change the volume of monitors that have none of their own, Keyhop makes the sound quieter on its way there. It records nothing.</string>
 </dict>
 </plist>

@@ -22,7 +22,7 @@ brew install matthewgson/tap/keyhop
 brew services start keyhop          # now, and at every login
 ```
 
-macOS asks for one permission, Accessibility: System Settings > Privacy & Security > Accessibility > Keyhop. Keyhop needs it to hear its keys and to move the pointer, and starts as soon as it has it.
+macOS asks for one permission, Accessibility (and for another only if you use Keyhop for the [volume of a monitor](#volume-and-brightness-of-any-monitor) that has none): System Settings > Privacy & Security > Accessibility > Keyhop. Keyhop needs it to hear its keys and to move the pointer, and starts as soon as it has it.
 
 It never uses the network. To update: `brew upgrade keyhop && brew services restart keyhop`. To remove it: `brew services stop keyhop && brew uninstall keyhop`.
 
@@ -115,7 +115,13 @@ If your keyboard has no such keys, use others, or both: `['brightness-up', 'f2']
 - Other monitors get a command over the cable (DDC/CI), as if you had used the monitor's own buttons.
 - If a monitor does not take commands, Keyhop makes its picture darker instead. That does not save power, but it works with every monitor, and it is undone by itself should Keyhop ever crash.
 
-**Volume** is that of whatever plays the sound. If that is a monitor, it has to take commands, or its volume cannot be changed from the Mac. Keyhop then says so.
+**Volume** is that of whatever plays the sound:
+
+- The Mac's own speakers, headphones and the like: macOS sets it.
+- Monitors that take commands get one for this, too.
+- For everything else, Keyhop makes the sound quieter before it gets there. That works with every monitor.
+
+For the last of these, macOS asks whether Keyhop may record system audio, the first time you press such a key. There is no other way to get at the sound. Keyhop records nothing: it multiplies each piece of sound and passes it on, about 40 milliseconds later, which is too little to notice in a film. While something plays that way, macOS shows a purple dot in the corner of the screen. At 100% Keyhop leaves the sound alone, and it is at 100% whenever Keyhop does not run. Outputs that you made out of several in Audio MIDI Setup cannot be changed.
 
 Some monitors and adapters go black for a while when a Mac sends them any command. So Keyhop asks each monitor once, and only when you first press such a key for it. One that refuses, or is gone within ten seconds, is never asked again. After you have changed the cable or the adapter, `keyhop monitors ask` gives it another chance.
 
@@ -131,7 +137,7 @@ In a password field, macOS gives the keys only to the app that has the keyboard.
 - If a prompt appears while the pointer is moving, the pointer stops when you let go of the key. It never drifts off.
 - The login window and the lock screen are out of reach for every app.
 
-To be above permission alerts, Keyhop uses a few private functions of macOS, all in [`above.rs`](src/above.rs). Should they go away one day, the grid is below those alerts and everything else works as before. Those for the brightness of displays are in [`mac.rs`](src/mac.rs).
+To be above permission alerts, Keyhop uses a few private functions of macOS, all in [`above.rs`](src/above.rs). Should they go away one day, the grid is below those alerts and everything else works as before. Those for the brightness of displays are in [`mac.rs`](src/mac.rs), and those that ask for the audio permission in [`sound.rs`](src/sound.rs).
 
 ## Speed
 

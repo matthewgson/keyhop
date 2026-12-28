@@ -3,7 +3,8 @@
 //!
 //! - The Mac's own display, and Apple's: macOS sets the backlight.
 //! - Other monitors: a command over the cable, as if somebody had used the monitor's buttons.
-//! - Monitors that do not take commands: the picture gets darker instead. That works everywhere.
+//! - Monitors that do not take commands: the picture gets darker instead, and the sound quieter before it gets there.
+//!   That works everywhere.
 //!
 //! A command can make a monitor go black that was not made for it. So before the very first one, Keyhop
 //! writes down that this monitor refuses, and takes it back only after all went well for a while. Whatever happens, even if
@@ -56,7 +57,17 @@ pub struct Output {
     pub uid: String,
 }
 
-/// What a display makes of each color: the brightness of 0 to full red, then green and blue.
+/// Why the sound cannot be made quieter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loud {
+    /// macOS is asking the user whether that is all right.
+    Asking,
+    Forbidden,
+    /// macOS does not want to.
+    Failed,
+}
+
+/// What a display makes of each color:
 pub type Table = Vec<f32>;
 
 /// The hardware.
@@ -78,6 +89,10 @@ pub trait World {
     fn set_volume(&mut self, output: u32, v: f64) -> bool;
     fn muted(&mut self, output: u32) -> bool;
     fn set_muted(&mut self, output: u32, on: bool) -> bool;
+    /// Make what all apps play there quieter, from 0 to 1, or leave it alone. If it is not there, that is fine, too.
+    fn soften(&mut self, uid: &str, v: Option<f64>) -> Result<(), Loud>;
+    /// See whether that can pause. True if it has to be asked again soon.
+    fn rest(&mut self) -> bool;
     fn remembered(&mut self) -> String;
     fn remember(&mut self, text: &str);
 }
@@ -106,6 +121,20 @@ struct Known {
     manner: Manner,
     /// How bright its picture is, where that takes the place of the backlight.
     picture: f64,
+}
+
+/// The volume of an output that has none itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Soft {
+    volume: f64,
+    muted: bool,
+}
+const FULL: Soft = Soft { volume: 1.0, muted: false };
+impl Soft {
+    /// What is left of the sound. At full volume, nothing is done to it.
+    fn share(self) -> Option<f64> {
+        if self.muted { Some(0.0) } else { Some(self.volume).filter(|v| *v < 1.0) }
+    }
 }
 
 /// A number of a monitor and the highest that it can be.
@@ -189,6 +218,10 @@ pub struct Dials<W> {
     /// In percent, as the settings have it.
     pub step: f64,
     known: Vec<(String, Known)>,
+    /// By the output's `uid`. Those at full volume are left out.
+    sounds: Vec<(String, Soft)>,
+    /// Some output is being made quieter just now.
+    playing: bool,
     links: HashMap<String, Link>,
     memo: HashMap<(Dial, String), Option<(f64, f64)>>,
     /// The table of each display that is dimmed: as it was, and as Keyhop made it. Also of one that is gone for now: it
@@ -201,13 +234,16 @@ pub struct Dials<W> {
 
 impl<W: World> Dials<W> {
     pub fn new(mut w: W) -> Dials<W> {
-        let known = w.remembered().lines().filter_map(read_line).collect();
-        Dials { w, step: 6.25, known, links: HashMap::new(), memo: HashMap::new(), shades: HashMap::new(), trial: None, before_mute: HashMap::new() }
+        let text = w.remembered();
+        let known = text.lines().filter_map(read_line).collect();
+        let sounds = text.lines().filter_map(read_sound).collect();
+        let (links, memo, shades, before_mute) = Default::default();
+        Dials { w, step: 6.25, known, sounds, playing: false, links, memo, shades, trial: None, before_mute }
     }
 
-    /// Whether some picture is dimmed, by what was remembered.
-    pub fn is_dimmed(remembered: &str) -> bool {
-        remembered.lines().filter_map(read_line).any(|k| k.1.picture < 1.0)
+    /// Whether some picture is dimmed or some sound made quieter, by what was remembered.
+    pub fn has_work(remembered: &str) -> bool {
+        remembered.lines().any(|l| read_line(l).is_some_and(|k| k.1.picture < 1.0) || read_sound(l).is_some())
     }
 
     fn known(&self, key: &str) -> Known {
@@ -222,20 +258,27 @@ impl<W: World> Dials<W> {
         }
         self.known.retain(|x| x.0 != key);
         self.known.push((key.to_string(), k));
+        self.save();
+    }
+    fn save(&mut self) {
         let line = |(key, k): &(String, Known)| {
             let manner = MANNERS.iter().find(|m| m.1 == k.manner).map_or("new", |m| m.0);
             format!("{key}\t{manner}\t{:.4}\n", k.picture)
         };
-        let text = self.known.iter().map(line).collect::<String>();
+        let sound = |(uid, s): &(String, Soft)| format!("sound\t{:.4}\t{}\t{uid}\n", s.volume, if s.muted { "muted" } else { "on" });
+        let text = self.known.iter().map(line).chain(self.sounds.iter().map(sound)).collect::<String>();
         self.w.remember(&text);
     }
 
     /// Whether something will need doing before the next key.
     pub fn waiting(&self) -> bool {
-        self.trial.is_some()
+        self.trial.is_some() || self.playing
     }
-    /// The monitor that got its first command has had time to complain.
+    /// The monitor that got its first command has had time to complain, and there may be nothing left to play.
     pub fn idle(&mut self) {
+        if self.playing {
+            self.resound();
+        }
         if let Some(t) = self.trial.clone()
             && self.w.now() >= t.until
         {
@@ -259,6 +302,16 @@ impl<W: World> Dials<W> {
                 self.picture(d, v);
             }
         }
+        self.resound();
+    }
+
+    /// Outputs have come or gone, or somebody began to play: make quieter again what was so before.
+    pub fn resound(&mut self) {
+        let mut again = false;
+        for (uid, s) in self.sounds.clone() {
+            again |= self.w.soften(&uid, s.share()) == Err(Loud::Failed);
+        }
+        self.playing = !self.sounds.is_empty() && (self.w.rest() || again);
     }
 
     /// Let every monitor be asked once more: with another cable or adapter it may work.
@@ -418,12 +471,46 @@ impl<W: World> Dials<W> {
         }
         // A monitor. Of two that are alike, the one in use.
         let plays = |d: &&Display| !d.own && (!d.sound.is_empty() && o.uid.starts_with(&d.sound) || d.name == o.name);
-        let Some(d) = all.get(here).filter(plays).or_else(|| all.iter().find(plays)) else {
-            return (Err(format!("{} has no volume that can be changed.", o.name)), false);
-        };
-        match self.monitor_volume(d, turn) {
-            Ok((v, muted)) => (Ok(v), muted),
-            Err(_) => (Err(format!("{} does not let the Mac change its volume.", d.name)), false),
+        let monitor = all.get(here).filter(plays).or_else(|| all.iter().find(plays));
+        if let Some(Ok((v, muted))) = monitor.map(|d| self.monitor_volume(d, turn)) {
+            // From a time when it did not listen.
+            if self.soft(&o.uid) != FULL && turn != Turn::Ask && self.w.soften(&o.uid, None).is_ok() {
+                self.keep_soft(&o.uid, FULL);
+            }
+            return (Ok(v), muted);
+        }
+        self.soft_volume(&o, turn)
+    }
+
+    fn soft(&self, uid: &str) -> Soft {
+        self.sounds.iter().find(|s| s.0 == uid).map_or(FULL, |s| s.1)
+    }
+    fn keep_soft(&mut self, uid: &str, s: Soft) {
+        if s != self.soft(uid) {
+            self.sounds.retain(|x| x.0 != uid);
+            if s != FULL {
+                self.sounds.push((uid.to_string(), s));
+            }
+            self.save();
+        }
+    }
+    /// The volume of an output that nobody else can change.
+    fn soft_volume(&mut self, o: &Output, turn: Turn) -> (Result<f64, String>, bool) {
+        let old = self.soft(&o.uid);
+        if turn == Turn::Ask {
+            return (Ok(old.volume), old.muted);
+        }
+        let volume = turned(old.volume, &mut None, turn, self.step / 100.0, Some).unwrap_or(old.volume);
+        let new = Soft { volume, muted: turn == Turn::Mute && !old.muted };
+        match self.w.soften(&o.uid, new.share()) {
+            Ok(()) => {
+                self.keep_soft(&o.uid, new);
+                self.playing = self.w.rest();
+                (Ok(volume), new.muted)
+            }
+            Err(Loud::Asking) => (Err("Click Allow in macOS's question, then try again.".into()), false),
+            Err(Loud::Forbidden) => (Err("Allow Keyhop in System Settings: Privacy & Security, System Audio Recording.".into()), false),
+            Err(Loud::Failed) => (Err(format!("macOS does not change the volume of {}.", o.name)), false),
         }
     }
 
@@ -484,7 +571,8 @@ impl<W: World> Dials<W> {
     pub fn list(&mut self) -> String {
         self.idle();
         let mut lines = vec![];
-        for d in self.w.displays() {
+        let all = self.w.displays();
+        for d in &all {
             let k = self.known(&d.key);
             let on_trial = self.trial.as_ref().is_some_and(|t| t.key == d.key);
             let how = match k.manner {
@@ -497,13 +585,24 @@ impl<W: World> Dials<W> {
             lines.push(format!("{}: {how}", d.name));
         }
         if let Some(o) = self.w.output() {
-            let how = if self.w.volume(o.id).is_some() { "macOS sets its volume" } else { "only a monitor that takes commands can change its volume" };
+            let obeys = all.iter().any(|d| !d.sound.is_empty() && o.uid.starts_with(&d.sound) && self.known(&d.key).manner == Manner::Obeys);
+            let how = match self.w.volume(o.id) {
+                Some(_) => "macOS sets its volume",
+                None if obeys => "takes commands over the cable",
+                None => "has no volume that the Mac can set, so Keyhop makes the sound for it quieter",
+            };
             lines.push(format!("Sound, {}: {how}", o.name));
         }
         lines.join("\n")
     }
 }
 
+fn read_sound(l: &str) -> Option<(String, Soft)> {
+    let mut parts = l.strip_prefix("sound\t")?.splitn(3, '\t');
+    let (volume, muted, uid) = (parts.next()?.parse::<f64>().ok()?, parts.next()?, parts.next()?);
+    let s = Soft { volume, muted: muted == "muted" };
+    ((0.0..=1.0).contains(&volume) && !uid.is_empty() && s != FULL).then(|| (uid.to_string(), s))
+}
 fn read_line(l: &str) -> Option<(String, Known)> {
     let mut parts = l.split('\t');
     let (key, manner, picture) = (parts.next()?, parts.next()?, parts.next()?.trim().parse::<f64>().ok()?);
