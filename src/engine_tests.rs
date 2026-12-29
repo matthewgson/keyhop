@@ -699,6 +699,34 @@ fn a_shortcut_let_go_of_too_early_opens_nothing() {
 }
 
 #[test]
+fn it_listens_while_a_modifier_may_be_a_tap() {
+    let mut d = Desk::new("");
+    // Cmd-Space, with nothing but the key itself to say so.
+    d.modifier("left-cmd", true);
+    assert!(d.e.wants_keys());
+    assert!(!d.down("space") && !d.e.wants_keys(), "it is for the app, and no other key is of interest");
+    d.up("space");
+    d.modifier("left-cmd", false).wait(1.0);
+    assert!(!d.e.active());
+    // After a tap, until it is clear what it was.
+    d.quick_tap("left-cmd");
+    assert!(d.e.wants_keys() && !d.down("space"));
+    d.wait(1.0);
+    assert!(!d.e.active() && !d.e.wants_keys());
+    // A letter typed just before may come up during the tap.
+    d.down("a");
+    d.modifier("left-cmd", true).up("a");
+    d.modifier("left-cmd", false).wait(1.0);
+    assert!(d.path().is_some());
+    d.press("esc").wait(1.0);
+    // What is typed with Shift is nobody's business.
+    d.modifier("left-shift", true);
+    assert!(!d.e.wants_keys());
+    d.modifier("left-shift", false).modifier("right-cmd", true);
+    assert!(!d.e.wants_keys());
+}
+
+#[test]
 fn a_tap_that_can_only_be_one_does_not_wait() {
     let mut d = Desk::new("[start]\nhints = 'f13'");
     d.quick_tap("left-cmd");

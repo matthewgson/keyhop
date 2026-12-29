@@ -11,7 +11,7 @@ Signing in is where life without a mouse tends to end: while a password field ha
 - **Type your password, tap <kbd>⌘</kbd>, click *Sign in*.** No need to leave the field first. The grid, hints and free mode open right there, as fast as anywhere else.
 - **The two do not get in each other's way.** What you type for the grid goes to Keyhop and not into the password. When you are done, the field has the keyboard again, with your password as it was.
 - **Prompts are no wall.** The grid is above permission alerts and administrator prompts, where you can see it, and clicks their buttons.
-- **Your password stays yours.** With nothing open, Keyhop hears only modifier keys such as ⌘, and it never uses the network.
+- **Your password stays yours.** With nothing open, Keyhop hears only modifier keys such as ⌘, and other keys only while one of them is held that opens something, and a moment after, to tell ⌘C from a tap. It never uses the network.
 
 [How that works, and its limits](#password-fields-and-prompts).
 
@@ -46,7 +46,7 @@ This is a first release, tested only on macOS 26 with a US keyboard layout. It n
 | tap left <kbd>⌘</kbd> twice | **hints**: a label on everything that can be clicked in the front window, or on the desktop's files and folders if there is none |
 | tap right <kbd>⌥</kbd> | **free mode**: move, drag and scroll |
 
-A tap is the key alone, pressed and let go of. ⌘C and the like stay as they are, also if you let go of ⌘ a little too early: the grid waits 0.22 seconds for a second tap, and any other key or a click calls it off. `twice` under `[timing]` changes that time. With another key for hints, such as `hints = 'f13'` under `[start]`, the grid opens at once.
+A tap is the key alone, pressed and let go of. ⌘C and the like stay as they are, also if you let go of ⌘ a little too early: the grid waits 0.2 seconds for a second tap, and any other key or a click calls it off. `twice` under `[timing]` changes that time. With another key for hints, such as `hints = 'f13'` under `[start]`, the grid opens at once.
 
 **The grid.** Type the two letters of the box over your target, then a place inside it. The last key clicks. <kbd>Space</kbd> clicks in the middle of what you have typed so far, which is often enough for a button. With right <kbd>⌥</kbd> held, it is a right click. <kbd>Esc</kbd> after two keys moves the pointer there without a click. <kbd>⌫</kbd> takes a key back. With several displays, a tap on the left or right <kbd>⇧</kbd> goes to the next one.
 
@@ -176,7 +176,7 @@ Measured on an M2 Max with a 2560 × 1440 display at 60 Hz:
 
 | | |
 |---|---:|
-| From the tap to the grid on the screen | 33 ms, two pictures of the display, after the wait for a second tap (220 ms) |
+| From the tap to the grid on the screen | 33 ms, two pictures of the display, after the wait for a second tap (200 ms) |
 | From the last key to the click | 10 ms |
 | From the double tap to the hints | 47 ms |
 | Memory | 39 to 50 MB depending on the grid, which is ready to show |

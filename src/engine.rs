@@ -221,7 +221,7 @@ impl Engine {
         !self.eaten.is_empty()
     }
     pub fn wants_keys(&self) -> bool {
-        self.active() || self.twice.is_some() || !self.eaten.is_empty() || !self.swapped.is_empty() || self.with_fn()
+        self.active() || self.listening_for_tap() || self.twice.is_some() || !self.eaten.is_empty() || !self.swapped.is_empty() || self.with_fn()
     }
     /// Something of free mode is moving, or the ring after a pointer that a hand moves. Then `frame` should come with
     /// every picture of the display.
@@ -259,7 +259,8 @@ impl Engine {
             if all.without(key).empty() {
                 let again = tapped.is_some_and(|(k, at, n)| k == key && n == others && now - at <= self.cfg.secs(N::Twice));
                 if !(again && self.start(now, Trigger::Twice(key))) {
-                    self.armed = Some((key, now, others));
+                    // Not for the others: nobody has to listen to what is typed with Shift.
+                    self.armed = self.tap_means_something(key).then_some((key, now, others));
                 } else if let Some(h) = &mut self.hints {
                     h.old = Mods::default(); // Cmd-C right after a tap is still Cmd-C.
                 }
@@ -333,6 +334,11 @@ impl Engine {
         }
     }
 
+    fn tap_means_something(&self, m: Mods) -> bool {
+        let t = Trigger::Tap(m);
+        self.cfg.starts(t).is_some() || self.cfg.starts(Trigger::Twice(m)).is_some() || self.grid.is_some() && self.cfg.grid.iter().any(|(x, _)| *x == t)
+    }
+
     /// Whether one tap of this modifier means something, and two mean something else.
     fn may_be_two(&self, m: Mods) -> bool {
         self.cfg.starts(Trigger::Tap(m)).is_some() && self.cfg.starts(Trigger::Twice(m)).is_some()
@@ -359,7 +365,9 @@ impl Engine {
 
     /// A key went down or up. Returns whether to keep it from the app.
     pub fn key(&mut self, now: f64, code: u16, down: bool, repeat: bool) -> bool {
-        self.not_a_tap();
+        if down {
+            self.not_a_tap(); // The release may be that of a letter typed before.
+        }
         let known = self.eaten.iter().position(|e| e.code == code);
         let took = if !down {
             let Some(i) = known else { return false };

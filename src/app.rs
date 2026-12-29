@@ -103,6 +103,9 @@ struct App {
     hot: HotKeys,
     held: Vec<Combo>,
     taps: Option<(Tap, Tap)>,
+    /// Hears that there was a click or scrolling, while a modifier may be a tap.
+    clicks: Option<Tap>,
+    watching: bool,
     /// Whether the key tap is on.
     listening: bool,
     timer: Timer,
@@ -122,8 +125,7 @@ struct App {
     down_before: u128,
     /// When the keyboard was last seen guarded.
     guarded_at: f64,
-    /// What `ffi::happenings` said last, and how often it had grown while it could be trusted.
-    happened: u64,
+    /// How many keys, clicks and scrolling were heard while a modifier could have been a tap.
     others: u64,
     /// Where the last mouse event put the pointer.
     last: Point,
@@ -379,6 +381,23 @@ extern "C" fn on_modifier(_: Id, kind: u32, e: Id, _: Id) -> Id {
     e
 }
 
+/// A click or scrolling while a modifier is down, as in a Cmd-click.
+extern "C" fn on_click(_: Id, kind: u32, e: Id, _: Id) -> Id {
+    with(|a| {
+        if turned_off(kind) {
+            // Also sent when Keyhop itself turns it off.
+            if a.watching {
+                a.clicks.iter().for_each(|t| t.enable(true));
+            }
+        } else if a.engine.listening_for_tap() {
+            a.others += 1;
+            a.engine.not_a_tap();
+            a.settle();
+        }
+    });
+    e
+}
+
 /// A key for volume or brightness, or something else of that kind, of which there is a lot.
 extern "C" fn on_media(_: Id, kind: u32, e: Id, _: Id) -> Id {
     if turned_off(kind) {
@@ -567,6 +586,9 @@ impl App {
         let keys = Tap::new(&[ffi::KEY_DOWN, ffi::KEY_UP], false, on_key);
         let taps = modifiers.zip(keys).ok_or("macOS does not let Keyhop hear keys. Turn Keyhop off and on again: keyhop permissions")?;
         taps.1.enable(false);
+        // Clicks and scrolling, but no movement.
+        let clicks = Tap::new(&[1, 3, 25, 22], true, on_click);
+        clicks.iter().for_each(|t| t.enable(false));
         Ok(App {
             overlay: Overlay::new(&cfg, &s),
             which: cfg.which,
@@ -575,6 +597,8 @@ impl App {
             hot: HotKeys::new(),
             held: vec![],
             taps: Some(taps),
+            clicks,
+            watching: false,
             listening: false,
             timer: Timer::new(fire),
             frames: Frames::new(frame),
@@ -587,7 +611,6 @@ impl App {
             locked: false,
             down_before: 0,
             guarded_at: f64::MIN,
-            happened: 0,
             others: 0,
             last: ffi::pointer(),
             busy: None,
@@ -626,23 +649,18 @@ impl App {
         self.engine.guarded(g);
     }
 
-    /// Whether macOS may still be telling old news about keys (see `happenings`). Which ones are down it
-    /// always tells at once.
+    /// Whether the keyboard is guarded, or was a moment ago.
     fn late(&self) -> bool {
         ffi::now() - self.guarded_at < 0.6
     }
 
-    /// A number that is the same as before if no other key, click or scrolling came in between. While that
-    /// news is late, the last letter of a password would seem to come during the tap after it, so then
-    /// `another_key` finds out.
+    /// A number that is the same as before if no other key, click or scrolling came in between. The taps count
+    /// them as they come: macOS's own counters are up to half a second late, on macOS 27.3 everywhere. No tap hears keys
+    /// while the keyboard is guarded, so then `another_key` finds out.
     fn others(&mut self) -> u64 {
-        let h = ffi::happenings();
         if self.late() {
             self.another_key();
-        } else if h != self.happened {
-            self.others += 1;
         }
-        self.happened = h;
         self.others
     }
 
@@ -768,6 +786,7 @@ impl App {
 
     fn key(&mut self, code: u16, down: bool, repeat: bool) -> Fate {
         self.look();
+        self.others += u64::from(down);
         let now = ffi::now();
         let swapped = self.engine.swap(now, code, down, repeat);
         let kept = self.engine.key(now, swapped.unwrap_or(code), down, repeat);
@@ -851,6 +870,10 @@ impl App {
         if self.listening != (wanted && !has && self.detour.is_none()) {
             self.listening = !self.listening;
             self.taps.iter().for_each(|t| t.1.enable(self.listening));
+        }
+        if self.watching != self.engine.listening_for_tap() {
+            self.watching = !self.watching;
+            self.clicks.iter().for_each(|t| t.enable(self.watching));
         }
         let hit = self.engine.hit();
         if self.which != self.engine.cfg.which {

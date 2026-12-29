@@ -76,7 +76,6 @@ unsafe extern "C" {
     fn CGEventSourceSetLocalEventsSuppressionInterval(src: Id, secs: f64);
     fn CGEventSourceButtonState(s: i32, button: u32) -> bool;
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
-    fn CGEventSourceCounterForEventType(state: i32, kind: u32) -> u32;
     fn CGEventCreateKeyboardEvent(src: Id, key: u16, down: bool) -> Id;
     fn CGEventCreateMouseEvent(src: Id, kind: u32, at: Point, button: u32) -> Id;
     fn CGEventCreateScrollWheelEvent2(src: Id, unit: u32, n: u32, w1: i32, w2: i32, w3: i32) -> Id;
@@ -506,12 +505,6 @@ pub fn button_is_down(b: u32) -> bool {
 }
 pub fn key_is_down(code: u16) -> bool {
     unsafe { CGEventSourceKeyState(1, code) }
-}
-
-/// Counts keys, clicks and scrolling since login. It says how many there were, not which.
-/// Late while `guarded`: macOS brings these counters up to date only every half second then.
-pub fn happenings() -> u64 {
-    [KEY_DOWN, 1, 3, 25, 22].iter().map(|k| u64::from(unsafe { CGEventSourceCounterForEventType(1, *k) })).sum()
 }
 
 // --- Mouse ----------------------------------------------------------------------------------
