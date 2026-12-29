@@ -879,3 +879,23 @@ fn modifiers_of_the_shortcut_do_not_count() {
     d.wait(1.0).hints().answer(3).modifier("left-shift", false).modifier("left-shift", true).press("s");
     assert_eq!(d.did(), "Left1+100008 160,110 | up 160,110");
 }
+
+#[test]
+fn a_modifier_that_is_a_key_when_alone_still_works_when_held() {
+    let mut d = Desk::new("[keys]\nchange = { caps-lock = 'left-ctrl' }\nalone = { left-ctrl = 'esc' }");
+    let escs = |d: &Desk| d.acts.iter().filter(|a| matches!(a, Act::Key { .. })).count();
+    // Held for a shortcut, at once or after a while, and more than one of them.
+    for before in [0.02, 0.3, 2.0] {
+        d.modifier("left-ctrl", true).wait(before);
+        for k in ["c", "a"] {
+            assert!(!d.down(k), "the app gets it");
+            assert!(!d.up(k));
+        }
+        d.modifier("left-ctrl", false).wait(0.5);
+        assert_eq!(escs(&d), 0);
+    }
+    // Only by itself is it Esc.
+    d.modifier("left-ctrl", true).wait(0.1);
+    d.modifier("left-ctrl", false).wait(0.5);
+    assert_eq!(escs(&d), 1);
+}
