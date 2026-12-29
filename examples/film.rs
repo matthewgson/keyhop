@@ -349,7 +349,7 @@ impl Film {
     fn wait(&mut self, secs: f64) {
         let end = self.t + secs;
         loop {
-            let shown = self.e.moving().then(|| ((self.t * 60.0 + 1e-6).floor() + 1.0) / 60.0);
+            let shown = self.e.moving(self.t).then(|| ((self.t * 60.0 + 1e-6).floor() + 1.0) / 60.0);
             let inside = [self.e.next(self.t), shown, self.asked.map(|a| a.0)].into_iter().flatten().fold(f64::MAX, f64::min);
             let next = inside.min(self.next);
             if next > end {
@@ -676,7 +676,7 @@ fn main() {
     let cfg = config::parse("").0;
     let mut e = Engine::new(cfg.clone(), vec![SCREEN]);
     let rest = pt(420.0, 560.0);
-    e.pointer_is(rest);
+    e.pointer_is(0.0, rest);
     // Compressing is slow, so several threads share it.
     let (out, rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(24);
     let rx = Arc::new(Mutex::new(rx));

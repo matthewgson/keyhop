@@ -605,7 +605,7 @@ impl App {
 
     /// Before the engine hears of anything: where the pointer is, and whether the keyboard is guarded.
     fn look(&mut self) {
-        self.engine.pointer_is(ffi::pointer());
+        self.engine.pointer_is(ffi::now(), ffi::pointer());
         let g = ffi::guarded();
         if g != self.guarded {
             self.guarded = g;
@@ -869,7 +869,7 @@ impl App {
                 self.busy = ffi::Cf::keep(msg!(Id; p, c"beginActivityWithOptions:reason:", u64 = 0xff_00ef_ffff, Id = name!("Keyhop is on")));
             }
         }
-        self.frames.run(self.engine.moving());
+        self.frames.run(self.engine.moving(now));
         let watch = (self.late() && self.engine.listening_for_tap()).then_some(now + 0.008);
         let focus = if self.asked_at.is_some() {
             self.asked_at.map(|t| (t + REFUSED).max(now + 0.005))

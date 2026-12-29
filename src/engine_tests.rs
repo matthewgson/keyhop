@@ -22,7 +22,7 @@ impl Desk {
         cfg.set(N::Smooth, 0.9);
         assert!(wrong.is_empty(), "{wrong:?}");
         let mut e = Engine::new(cfg, vec![LAPTOP, MAIN]);
-        e.pointer_is(pt(1000.0, 700.0));
+        e.pointer_is(0.0, pt(1000.0, 700.0));
         Desk { e, t: 100.0, others: 0, acts: vec![], display: true }
     }
     /// Let time pass the way the app does: tick whenever the engine asks for it, and with a 60 Hz display.
@@ -30,7 +30,7 @@ impl Desk {
         let end = self.t + secs;
         let shown = |t: f64| (t * 60.0 + 1e-6).floor() / 60.0 + 1.0 / 60.0;
         loop {
-            let frame = (self.e.moving() && self.display).then_some(shown(self.t));
+            let frame = (self.e.moving(self.t) && self.display).then_some(shown(self.t));
             let Some(n) = [self.e.next(self.t), frame].into_iter().flatten().min_by(f64::total_cmp).filter(|n| *n <= end) else { break };
             self.t = n.max(self.t + 1e-7);
             if frame == Some(n) { self.e.frame(self.t, self.t + 1.0 / 60.0) } else { self.e.tick(self.t) }
@@ -343,6 +343,27 @@ fn the_display_sets_the_pace_but_not_the_distance() {
     let ((with, n), (without, m)) = (far(true), far(false));
     assert!((58..=68).contains(&n) && (42..=52).contains(&m), "{n} and {m} steps");
     assert!((with - without).abs() < 13.0, "{with} and {without}");
+}
+
+/// The ring stays with a pointer that a hand moves: a look with every picture, but only as long as it moves.
+#[test]
+fn free_mode_follows_a_hand() {
+    let mut d = Desk::new("");
+    d.e.pointer_is(d.t, pt(900.0, 700.0));
+    assert!(!d.e.moving(d.t), "not without free mode");
+    d.tap("right-opt").wait(1.0);
+    assert!(!d.e.moving(d.t), "nothing moves");
+    d.e.pointer_is(d.t, pt(900.0, 700.0));
+    assert!(!d.e.moving(d.t), "it is where it was");
+    for x in 0..30 {
+        d.e.pointer_is(d.t, pt(901.0 + f64::from(x), 700.0));
+        assert!(d.e.moving(d.t));
+        d.wait(1.0 / 60.0);
+    }
+    assert_eq!(d.e.pointer(), pt(930.0, 700.0));
+    d.wait(LED);
+    assert!(!d.e.moving(d.t), "at rest again");
+    assert!(d.acts.is_empty(), "looking moves nothing: {:?}", d.acts);
 }
 
 #[test]

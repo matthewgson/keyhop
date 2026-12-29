@@ -16,6 +16,8 @@ const SETTLE: f64 = 0.008;
 const PRESS: f64 = 0.02;
 /// Movement follows the display, but does not wait for it longer than this.
 const WAIT: f64 = 0.022;
+/// A mouse or trackpad that has not moved the pointer for this long is at rest.
+const LED: f64 = 0.3;
 /// Longest press of a modifier that still makes it the key from `keys.alone`.
 const ALONE: f64 = 1.0;
 
@@ -87,6 +89,8 @@ struct Free {
     rest: Point,
     /// Time of the last step while something moves.
     moving: Option<f64>,
+    /// When a mouse or trackpad last moved the pointer.
+    led: Option<f64>,
     /// The last time that anything was done.
     used: f64,
     /// The button that is down, its key, and which click in a row it is.
@@ -179,8 +183,11 @@ impl Engine {
     }
 
     /// Where the pointer really is. Ignored while Keyhop moves it: its own count is finer and never late.
-    pub fn pointer_is(&mut self, p: Point) {
+    pub fn pointer_is(&mut self, now: f64, p: Point) {
         if self.queue.is_empty() && self.free.as_ref().is_none_or(|f| f.moving.is_none()) {
+            if let Some(f) = self.free.as_mut().filter(|_| p != self.pointer) {
+                f.led = Some(now);
+            }
             self.pointer = p;
         }
     }
@@ -213,9 +220,10 @@ impl Engine {
     pub fn wants_keys(&self) -> bool {
         self.active() || self.twice.is_some() || !self.eaten.is_empty() || !self.swapped.is_empty() || self.with_fn()
     }
-    /// Something of free mode is moving. Then `tick` should come with every picture of the display.
-    pub fn moving(&self) -> bool {
-        self.free.as_ref().is_some_and(|f| f.moving.is_some())
+    /// Something of free mode is moving, or the ring after a pointer that a hand moves. Then `frame` should come with
+    /// every picture of the display.
+    pub fn moving(&self, now: f64) -> bool {
+        self.free.as_ref().is_some_and(|f| f.moving.is_some() || f.led.is_some_and(|t| now - t < LED))
     }
     /// A modifier is down that may turn out to be a tap.
     pub fn listening_for_tap(&self) -> bool {
@@ -596,7 +604,7 @@ impl Engine {
             self.free = None;
         } else {
             let zero = Point::default();
-            self.free = Some(Free { down: vec![], speed: zero, wheel: zero, rest: zero, moving: None, used: now, button: None, last: None });
+            self.free = Some(Free { down: vec![], speed: zero, wheel: zero, rest: zero, moving: None, led: None, used: now, button: None, last: None });
         }
     }
 
