@@ -9,6 +9,9 @@ die() { echo "release: $*" >&2; exit 1; }
 [[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: scripts/release.sh X.Y.Z"
 [ -z "$(git status --porcelain)" ] || die "commit or stash your changes first"
 for tool in gh jq; do command -v $tool >/dev/null || die "needs $tool"; done
+# Before anything is published: without the same certificate, every user would lose the permissions.
+id=${KEYHOP_SIGN_IDENTITY:-Glint Code Signing}
+security find-identity -p codesigning | grep -qF "\"$id\"" || die "no certificate \"$id\"; set KEYHOP_SIGN_IDENTITY"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 REPO=matthewgson/keyhop TAP_REPO=matthewgson/homebrew-tap FORMULA=matthewgson/tap/keyhop
 
@@ -45,8 +48,6 @@ brew bottle -q --json --root-url="https://github.com/$TAP_REPO/releases/download
 json=$(ls ./*.bottle.json)
 file=$(jq -r '.[].bottle.tags[].local_filename' "$json"); name=$(jq -r '.[].bottle.tags[].filename' "$json")
 # Homebrew builds without a keychain. Signed here, macOS keeps the permissions across versions.
-id=${KEYHOP_SIGN_IDENTITY:-Glint Code Signing}
-security find-identity -p codesigning | grep -qF "\"$id\"" || die "no certificate \"$id\"; set KEYHOP_SIGN_IDENTITY"
 mkdir x; tar -xzf "$file" -C x
 codesign --force --identifier app.keyhop.Keyhop --sign "$id" x/keyhop/*/Keyhop.app
 codesign --verify --strict x/keyhop/*/Keyhop.app
