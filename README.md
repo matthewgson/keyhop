@@ -18,11 +18,21 @@ Signing in is where life without a mouse tends to end: while a password field ha
 ## Install
 
 ```sh
+brew tap matthewgson/tap
+brew trust matthewgson/tap          # if your Homebrew has this command: it loads no other people's formulae without it
 brew install matthewgson/tap/keyhop
 brew services start keyhop          # now, and at every login
+keyhop permissions                  # shows where to allow it, and waits until you have
 ```
 
-macOS asks for one permission, Accessibility (and for another only if you use Keyhop for the [volume of a monitor](#volume-and-brightness-of-any-monitor) that has none): System Settings > Privacy & Security > Accessibility > Keyhop. Keyhop needs it to hear its keys and to move the pointer, and starts as soon as it has it.
+Keyhop needs one permission, to hear its keys and to move the pointer (and another only if you use it for the [volume of a monitor](#volume-and-brightness-of-any-monitor) that has none). It is in System Settings > Privacy & Security:
+
+- **macOS 27:** **System & App Protection Override**. The page that is still called Accessibility is only for screen readers and the like, and Keyhop is not in it.
+- **macOS 26 and before:** **Accessibility**.
+
+macOS does not always ask, nor put Keyhop in the list. Then drag it there from the Finder window that `keyhop permissions` opens, or click **+**. Keyhop starts by itself once it is allowed.
+
+**Coming from Karabiner-Elements or Mouseless?** Quit them first: two programs that change the same keys get in each other's way.
 
 It never uses the network. To update: `brew upgrade keyhop && brew services restart keyhop`. To remove it: `brew services stop keyhop && brew uninstall keyhop`.
 
@@ -36,7 +46,7 @@ This is a first release, tested only on macOS 26 with a US keyboard layout. It n
 | tap left <kbd>⌘</kbd> twice | **hints**: a label on everything that can be clicked in the front window, or on the desktop's files and folders if there is none |
 | tap right <kbd>⌥</kbd> | **free mode**: move, drag and scroll |
 
-A tap is the key alone, pressed and let go of. ⌘C and the like stay as they are.
+A tap is the key alone, pressed and let go of. ⌘C and the like stay as they are, also if you let go of ⌘ a little too early: the grid waits 0.22 seconds for a second tap, and any other key or a click calls it off. `twice` under `[timing]` changes that time. With another key for hints, such as `hints = 'f13'` under `[start]`, the grid opens at once.
 
 **The grid.** Type the two letters of the box over your target, then a place inside it. The last key clicks. <kbd>Space</kbd> clicks in the middle of what you have typed so far, which is often enough for a button. With right <kbd>⌥</kbd> held, it is a right click. <kbd>Esc</kbd> after two keys moves the pointer there without a click. <kbd>⌫</kbd> takes a key back. With several displays, a tap on the left or right <kbd>⇧</kbd> goes to the next one.
 
@@ -166,7 +176,7 @@ Measured on an M2 Max with a 2560 × 1440 display at 60 Hz:
 
 | | |
 |---|---:|
-| From the tap to the grid on the screen | 33 ms, two pictures of the display |
+| From the tap to the grid on the screen | 33 ms, two pictures of the display, after the wait for a second tap (220 ms) |
 | From the last key to the click | 10 ms |
 | From the double tap to the hints | 47 ms |
 | Memory | 39 to 50 MB depending on the grid, which is ready to show |

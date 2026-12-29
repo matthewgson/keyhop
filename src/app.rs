@@ -160,19 +160,15 @@ pub fn run() -> Result<(), String> {
     let app = ffi::app();
     // "Prohibited" apps cannot be activated, so starting Keyhop never takes the keyboard.
     msg!(bool; app, c"setActivationPolicy:", i64 = 2);
-    if !ffi::trusted(true) {
-        eprintln!("keyhop: waiting for permission: System Settings > Privacy & Security > Accessibility > Keyhop");
-        while !ffi::trusted(false) {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-    // Only now: until here nobody could answer a command, and a signal should simply end it.
-    stop_on_signals();
     ipc::serve()?;
+    crate::permission::wait();
+    // Only now: until here a signal should simply end it.
+    stop_on_signals();
     let _ = WAKE.set(Source::new(drain));
     watch_displays();
     watch_lock();
     watch_sleep();
+    watch_quit();
     remap::watch(keyboards_changed);
     let a = ffi::pooled(App::start)?;
     APP.with(|slot| *slot.borrow_mut() = Some(a));
@@ -247,6 +243,15 @@ fn watch_sleep() {
     observe(msg!(Id; shared, c"notificationCenter"), "NSWorkspaceDidWakeNotification", awake);
 }
 
+/// Another program, such as System Settings, asks Keyhop to quit.
+fn watch_quit() {
+    extern "C" fn quits(_: Id, _: Id) {
+        stop(1);
+    }
+    let own = msg!(Id; ffi::class(c"NSNotificationCenter"), c"defaultCenter");
+    observe(own, "NSApplicationWillTerminateNotification", quits);
+}
+
 /// The grid can be above the lock screen, where it has no business.
 fn watch_lock() {
     extern "C" fn locked(_: Id, _: Id) {
@@ -283,7 +288,7 @@ extern "C" fn drain(_: Id) {
     let events = std::mem::take(&mut *INBOX.lock().expect("not poisoned"));
     for e in events {
         match e {
-            Event::Stop => stop(),
+            Event::Stop => stop(1),
             Event::Targets(ask, found) => drop(with(|a| {
                 a.look();
                 a.engine.targets(ask, &found);
@@ -302,14 +307,16 @@ extern "C" fn drain(_: Id) {
                 let _ = reply.send(with(|a| a.command(&args)).unwrap_or_else(|| Err("Keyhop is busy".into())));
                 if quit {
                     std::thread::sleep(Duration::from_millis(50)); // For the answer to get out.
-                    stop();
+                    stop(0);
                 }
             }
         }
     }
 }
 
-fn stop() {
+/// `code` 0 is for the user's own `keyhop quit`. After anything else launchd starts Keyhop again, unless it was launchd
+/// that ended it: macOS quits an app to give it a permission, and does not always bring it back.
+fn stop(code: i32) -> ! {
     with(|a| {
         a.engine.stop();
         a.settle();
@@ -320,7 +327,7 @@ fn stop() {
             d.over();
         }
     });
-    std::process::exit(0);
+    std::process::exit(code);
 }
 
 extern "C" fn fire(_: Id, _: Id) {
@@ -558,7 +565,7 @@ impl App {
         let (cfg, s) = (load(), screens());
         let modifiers = Tap::new(&[ffi::FLAGS_CHANGED], true, on_modifier);
         let keys = Tap::new(&[ffi::KEY_DOWN, ffi::KEY_UP], false, on_key);
-        let taps = modifiers.zip(keys).ok_or("macOS does not let Keyhop hear keys. Turn Keyhop off and on again in System Settings > Privacy & Security > Accessibility")?;
+        let taps = modifiers.zip(keys).ok_or("macOS does not let Keyhop hear keys. Turn Keyhop off and on again: keyhop permissions")?;
         taps.1.enable(false);
         Ok(App {
             overlay: Overlay::new(&cfg, &s),
@@ -778,7 +785,10 @@ impl App {
 
     fn tick(&mut self, now: f64) {
         self.look();
-        if self.late() {
+        if self.engine.tap_waits() {
+            let others = self.others();
+            self.engine.others_are(others);
+        } else if self.late() {
             self.another_key();
         }
         self.check_held(now);

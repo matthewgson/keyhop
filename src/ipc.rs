@@ -6,10 +6,18 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::Duration;
 
 pub type Reply = Result<String, String>;
+
+/// The exit code of every command while Keyhop waits for its permission.
+pub const WAITS: u8 = 3;
+static WAITING: AtomicBool = AtomicBool::new(false);
+pub fn waiting(on: bool) {
+    WAITING.store(on, Relaxed);
+}
 
 /// Where the socket lives.
 pub fn dir() -> PathBuf {
@@ -44,9 +52,18 @@ fn client(mut s: UnixStream) -> std::io::Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut buf = String::new();
     (&mut s).take(64 << 10).read_to_string(&mut buf)?;
-    let (code, text) = match run(buf.split('\0').map(String::from).collect()) {
-        Ok(t) => (0u8, t),
-        Err(t) => (1, t),
+    let args: Vec<String> = buf.split('\0').map(String::from).collect();
+    let (code, text) = if WAITING.load(Relaxed) {
+        if args[0] == "quit" {
+            s.write_all(&[0])?;
+            std::process::exit(0);
+        }
+        (WAITS, "Keyhop is waiting for its permission: keyhop permissions".into())
+    } else {
+        match run(args) {
+            Ok(t) => (0u8, t),
+            Err(t) => (1, t),
+        }
     };
     s.write_all(&[code])?;
     s.write_all(text.as_bytes())

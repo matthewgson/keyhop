@@ -123,6 +123,8 @@ pub struct Engine {
     armed: Option<(Mods, f64, u64)>,
     /// The last tap, in the same way: the next may make it a double one.
     tapped: Option<(Mods, f64, u64)>,
+    /// A tap that waits because a second one would mean something else: which, until when, and that count.
+    waiting: Option<(Mods, f64, u64)>,
     /// The same as `armed` for one that is a key when alone. Here others may be down, as in Cmd-Esc.
     alone: Option<(Mods, f64, u64)>,
     /// Another program (Karabiner) already does what `[keys]` says.
@@ -153,6 +155,7 @@ impl Engine {
             mods: Mods::NONE,
             armed: None,
             tapped: None,
+            waiting: None,
             alone: None,
             spare: false,
             swapped: vec![],
@@ -225,9 +228,18 @@ impl Engine {
     pub fn moving(&self, now: f64) -> bool {
         self.free.as_ref().is_some_and(|f| f.moving.is_some() || f.led.is_some_and(|t| now - t < LED))
     }
-    /// A modifier is down that may turn out to be a tap.
+    /// A modifier is down that may turn out to be a tap, or was one and waits.
     pub fn listening_for_tap(&self) -> bool {
-        self.armed.is_some() || self.alone.is_some()
+        self.armed.is_some() || self.alone.is_some() || self.waiting.is_some()
+    }
+    pub fn tap_waits(&self) -> bool {
+        self.waiting.is_some()
+    }
+    /// A tap that waits is none if something else has happened since: Cmd came up a little before Space did.
+    pub fn others_are(&mut self, others: u64) {
+        if self.waiting.is_some_and(|w| w.2 != others) {
+            self.not_a_tap();
+        }
     }
 
     // --- Modifiers --------------------------------------------------------------------------
@@ -239,6 +251,7 @@ impl Engine {
             h.old = h.old.only(all);
         }
         let (armed, alone, tapped) = (self.armed.take(), self.alone.take(), self.tapped.take());
+        self.waiting = None;
         let becomes = self.cfg.alone.iter().find(|(m, _)| *m == key && !self.spare).map(|(_, c)| *c);
         if down {
             self.alone = becomes.map(|_| (key, now, others));
@@ -254,7 +267,7 @@ impl Engine {
         } else if let Some(code) = becomes.filter(|_| alone.is_some_and(|(k, at, n)| k == key && n == others && now - at <= ALONE)) {
             self.send(now, code);
         } else if armed.is_some_and(|(k, at, n)| k == key && n == others && now - at <= self.cfg.secs(N::Tap)) {
-            self.tap(now, key);
+            self.tap(now, key, others);
             self.tapped = Some((key, now, others));
         }
         self.flush(now);
@@ -262,7 +275,7 @@ impl Engine {
 
     /// Something else happened while a modifier was down.
     pub fn not_a_tap(&mut self) {
-        (self.armed, self.alone, self.tapped) = (None, None, None);
+        (self.armed, self.alone, self.tapped, self.waiting) = (None, None, None, None);
     }
 
     /// Press a key for the user: for Keyhop itself if it means something here, or else for the app.
@@ -305,14 +318,24 @@ impl Engine {
         }
     }
 
-    fn tap(&mut self, now: f64, m: Mods) {
+    fn tap(&mut self, now: f64, m: Mods, others: u64) {
         let t = Trigger::Tap(m);
         if self.grid.is_some()
             && let Some(a) = self.cfg.grid.iter().find(|(x, _)| *x == t).map(|(_, a)| *a)
         {
             return self.grid_act(now, a);
         }
-        self.start(now, t);
+        // What is open goes away at once.
+        if self.grid.is_none() && self.hints.is_none() && self.may_be_two(m) {
+            self.waiting = Some((m, now + self.cfg.secs(N::Twice), others));
+        } else {
+            self.start(now, t);
+        }
+    }
+
+    /// Whether one tap of this modifier means something, and two mean something else.
+    fn may_be_two(&self, m: Mods) -> bool {
+        self.cfg.starts(Trigger::Tap(m)).is_some() && self.cfg.starts(Trigger::Twice(m)).is_some()
     }
 
     /// Something from `[start]`. Returns whether it was one.
@@ -736,6 +759,9 @@ impl Engine {
             self.step(now);
         }
         self.twice = self.twice.filter(|t| now <= t.2);
+        if let Some((m, _, _)) = self.waiting.filter(|w| now >= w.1) {
+            self.start(now, Trigger::Tap(m)); // No second one came.
+        }
         let idle = self.cfg.n(N::OffAfter);
         if self.hints.as_ref().is_some_and(|h| h.marks.is_none() && now - h.since > 2.0) {
             self.hide(); // No answer.
@@ -765,7 +791,8 @@ impl Engine {
         let eaten = (!self.eaten.is_empty()).then_some(now + if self.eaten.iter().any(|e| e.seen) { 0.02 } else { 0.5 });
         let swapped = (!self.swapped.is_empty()).then_some(now + 0.5);
         let twice = self.twice.map(|t| t.2 + 1e-3);
-        [queue, free, grid, eaten, swapped, twice].into_iter().flatten().min_by(f64::total_cmp)
+        let waiting = self.waiting.map(|w| w.1);
+        [queue, free, grid, eaten, swapped, twice, waiting].into_iter().flatten().min_by(f64::total_cmp)
     }
 
     /// Whether macOS is guarding the keyboard. When that begins, releases of keys that are down may never
@@ -804,6 +831,7 @@ impl Engine {
     /// Back to nothing: the button up, the grid and free mode off.
     pub fn stop(&mut self) {
         self.hide();
+        self.not_a_tap();
         self.rest_free();
         self.free = None;
         self.eaten.clear();

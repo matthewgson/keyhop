@@ -18,6 +18,7 @@ mod layer;
 mod levels;
 mod mac;
 mod overlay;
+mod permission;
 mod remap;
 mod settings;
 mod sound;
@@ -40,7 +41,7 @@ Keyhop: the mouse, on your keyboard
   keyhop quit                stop it
   keyhop check-config [FILE] look for mistakes in the settings
   keyhop defaults            print the settings file with every default
-  keyhop permissions         ask macOS for the permission Keyhop needs, and wait for it";
+  keyhop permissions         show how to give Keyhop the permission it needs, and wait for it";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,7 +51,9 @@ fn main() {
     let code = match first {
         _ if from_finder => daemon(),
         Some("daemon") => daemon(),
-        Some("permissions") => permissions(),
+        Some("permissions") => permission::help(),
+        // Not for people: whether macOS allows Keyhop what it needs. See `permission::wait`.
+        Some("trusted") => i32::from(!ffi::trusted(false)),
         Some("check-config") => check(args.get(1)),
         Some("defaults") => {
             print!("{}", config::DEFAULT);
@@ -93,15 +96,6 @@ fn daemon() -> i32 {
     }
 }
 
-fn permissions() -> i32 {
-    ffi::trusted(true);
-    while !ffi::trusted(false) {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    println!("granted"); // For scripts that wait for it.
-    0
-}
-
 /// Works whether or not Keyhop is running.
 fn change_keys(what: Option<&str>) -> i32 {
     let done = match what {
@@ -113,7 +107,7 @@ fn change_keys(what: Option<&str>) -> i32 {
         eprintln!("keyhop: {e}");
         return 1;
     }
-    if ipc::send(&["reload".into()]).is_none() && what == Some("on") {
+    if ipc::send(&["reload".into()]).is_none_or(|r| r.0 == ipc::WAITS) && what == Some("on") {
         remap::apply(&config::load().0, false, None);
         println!("Keyhop is not running. Until it is, only the changes of `without-keyhop` are there.");
     }

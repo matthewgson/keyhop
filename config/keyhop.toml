@@ -100,7 +100,8 @@ keys = 'ASDFGHJKLXCVBN'     # what labels are made of
 
 [timing]
 tap = 250                   # longest press that counts as a tap
-twice = 300                 # longest time between the two taps of a double tap
+twice = 220                 # longest time between the two taps of a double tap. If one tap of the same key opens
+                            # something else, that waits this long, and any other key or a click calls it off
 again = 400                 # a click key of free mode, or the last key of a file's label, once more within this: double click
 
 # --- Looks ------------------------------------------------------------------------------------

@@ -46,7 +46,12 @@ impl Desk {
         self.acts.extend(self.e.take());
         self.wait(0.03)
     }
+    /// A tap, and a look at what it opens, which may have to wait for a second one.
     fn tap(&mut self, name: &str) -> &mut Desk {
+        self.quick_tap(name);
+        if self.e.tap_waits() { self.wait(0.25) } else { self }
+    }
+    fn quick_tap(&mut self, name: &str) -> &mut Desk {
         self.modifier(name, true).modifier(name, false)
     }
     /// Returns whether the key was kept from the app.
@@ -638,30 +643,72 @@ impl Desk {
 fn a_double_tap_shows_hints() {
     let looks = |d: &Desk| d.acts.iter().filter(|a| matches!(a, Act::Look(_))).count();
     let mut d = Desk::new("");
-    // The first tap shows the grid at once. Hints begin when the key goes down again, not when it comes up.
-    d.tap("left-cmd");
-    assert!(d.path().is_some() && looks(&d) == 0);
+    // The grid is not there in between. Hints begin when the key goes down again, not when it comes up.
+    d.quick_tap("left-cmd");
+    assert!(!d.e.active() && d.e.tap_waits() && looks(&d) == 0);
     d.modifier("left-cmd", true);
     assert!(d.path().is_none() && looks(&d) == 1);
     d.modifier("left-cmd", false).answer(3);
     assert!(d.hinting() && d.path().is_none());
-    // A single tap shows the grid instead, and that one can be the first of two as well.
-    d.wait(1.0).tap("left-cmd");
+    d.wait(1.0);
+    assert!(d.path().is_none(), "nor does it come afterwards");
+    // A single tap puts the grid in their place at once.
+    d.press("esc").tap("left-cmd");
     assert!(!d.hinting() && d.path().is_some());
-    d.tap("left-cmd").answer(3).press("esc");
-    assert!(looks(&d) == 2 && !d.e.active());
+    d.press("esc");
     // Two slow taps, two different keys, or one with something in between are no double tap.
-    d.wait(1.0).tap("left-cmd").wait(0.4).tap("left-cmd");
-    assert!(looks(&d) == 2 && !d.e.active());
-    d.wait(1.0).tap("left-cmd").press("a").tap("left-cmd");
-    assert!(looks(&d) == 2 && !d.e.active());
-    d.wait(1.0).tap("left-cmd");
+    d.wait(1.0).quick_tap("left-cmd").wait(0.4);
+    assert!(d.path().is_some());
+    d.quick_tap("left-cmd");
+    assert!(looks(&d) == 1 && !d.e.active());
+    d.wait(1.0).quick_tap("left-cmd").quick_tap("right-cmd").wait(1.0);
+    assert!(looks(&d) == 1 && !d.e.active());
+    d.wait(1.0).quick_tap("left-cmd");
     d.others += 1;
-    d.tap("left-cmd").wait(1.0);
-    assert!(looks(&d) == 2 && !d.e.active());
+    d.quick_tap("left-cmd");
+    assert!(looks(&d) == 1);
+    d.wait(1.0).press("esc");
     // Cmd-C right after a tap is for the app.
-    d.tap("left-cmd").modifier("left-cmd", true).answer(3);
+    d.wait(1.0).quick_tap("left-cmd").modifier("left-cmd", true).answer(3);
     assert!(!d.down("c") && !d.e.active());
+}
+
+#[test]
+fn a_shortcut_let_go_of_too_early_opens_nothing() {
+    let mut d = Desk::new("");
+    // Cmd-Space, but Cmd comes up just before Space goes down.
+    d.quick_tap("left-cmd");
+    d.others += 1;
+    let n = d.others;
+    d.e.others_are(n); // As the app does before every tick.
+    d.wait(1.0);
+    assert!(!d.e.active() && !d.e.tap_waits());
+    // The same if it is a key that Keyhop hears, or another modifier.
+    d.quick_tap("left-cmd").press("a").wait(1.0);
+    assert!(!d.e.active());
+    d.quick_tap("left-cmd").modifier("left-shift", true).wait(1.0).modifier("left-shift", false);
+    assert!(!d.e.active());
+    // Nothing else happened: a tap.
+    d.quick_tap("left-cmd");
+    d.e.others_are(n);
+    d.wait(1.0);
+    assert!(d.path().is_some());
+    d.press("esc").wait(1.0).quick_tap("left-cmd").e.stop();
+    d.wait(1.0);
+    assert!(!d.e.active(), "the screen was locked meanwhile");
+}
+
+#[test]
+fn a_tap_that_can_only_be_one_does_not_wait() {
+    let mut d = Desk::new("[start]\nhints = 'f13'");
+    d.quick_tap("left-cmd");
+    assert!(d.path().is_some());
+    // And what is open closes at once.
+    let mut d = Desk::new("");
+    d.tap("left-cmd").quick_tap("left-cmd");
+    assert!(d.path().is_none() && !d.e.tap_waits());
+    d.quick_tap("right-opt");
+    assert!(d.e.active());
 }
 
 #[test]

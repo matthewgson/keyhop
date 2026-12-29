@@ -34,7 +34,7 @@ for g in "" guard; do
   expect "free mode ends$where" "$(is 'free mode off')" = 1
   run $g +f13 20 -f13 40 +f16 250 =f16 =f16 =f16 -f16 100 50 +f18 -f18 >/dev/null
   n=$(moves); expect "repeats do not matter$where" "$n" -ge 17
-  run $g +right-cmd 60 -right-cmd 80 $two +f17 30 -f17 >/dev/null
+  run $g +right-cmd 60 -right-cmd 300 $two +f17 30 -f17 >/dev/null
   expect "a tap opens the grid, and the third key clicks$where" "$(clicks)$(releases)" = 11
   sleep 0.45
   # F16 and F17 make the labels. Three places: one of them has a label of one key.
@@ -51,9 +51,11 @@ for g in "" guard; do
   run $g +right-cmd 40 -right-cmd 400 +right-cmd 40 -right-cmd 60 >/dev/null
   expect "two slow taps do not$where" "$(is 'grid off, hints off')" = 1
   sleep 0.35
-  run $g +right-cmd 40 +f19 30 -f19 20 -right-cmd 80 +f18 20 -f18 30 >/dev/null
+  run $g +right-cmd 40 +f19 30 -f19 20 -right-cmd 300 +f18 20 -f18 30 >/dev/null
   expect "a shortcut is no tap$where" "$(is 'grid off')" = 1
-  run $g +right-cmd 400 -right-cmd 60 >/dev/null
+  run $g +right-cmd 40 -right-cmd 40 +f17 30 -f17 300 >/dev/null
+  expect "nor is one let go of a little too early$where" "$(is 'grid off')" = 1
+  run $g +right-cmd 400 -right-cmd 300 >/dev/null
   expect "a long press is no tap$where" "$(is 'grid off')" = 1
 done
 for g in "" guard; do
@@ -62,7 +64,7 @@ for g in "" guard; do
   expect "a modifier alone is a key$where" "$(grep -c '^Key { code: 79' "$dir/log")" = 1
   run $g +right-ctrl 20 +f19 20 -f19 20 -right-ctrl 60 +f18 20 -f18 30 >/dev/null
   expect "with another key it is not$where" "$(grep -c '^Key {' "$dir/log")" = 0
-  run $g +right-cmd 40 -right-cmd 60 $two +fn 20 +f16 30 -f16 20 -fn 60 >/dev/null
+  run $g +right-cmd 40 -right-cmd 300 $two +fn 20 +f16 30 -f16 20 -fn 60 >/dev/null
   expect "Fn makes one key another$where" "$(clicks)$(releases)" = 11
   sleep 0.45
 done
@@ -75,13 +77,13 @@ run guard +f13 20 -f13 60 has +l 250 =l =l =l -l 100 50 +f18 -f18 >/dev/null
 expect "letters move the pointer in a password field" "$(moves)" -ge 15
 run guard +f13 20 -f13 60 has +f17 12 +l 60 -l 20 -f17 60 +f18 -f18 >/dev/null
 expect "a letter right after a click stays out of the password" "$(grep -c '^key 37 down Keep' "$dir/log")" -ge 1
-run guard +right-cmd 40 -right-cmd 60 $two has +c 30 -c 60 >/dev/null
+run guard +right-cmd 40 -right-cmd 300 $two has +c 30 -c 60 >/dev/null
 expect "letters click from the grid in a password field" "$(clicks)$(releases)" = 11
 sleep 0.45
-run guard +right-cmd 40 -right-cmd 60 $two has +space 30 -space 60 >/dev/null
+run guard +right-cmd 40 -right-cmd 300 $two has +space 30 -space 60 >/dev/null
 expect "Space clicks from the grid in a password field" "$(clicks)$(releases)$(is 'grid off')" = 111
 sleep 0.45
-run guard +right-cmd 40 -right-cmd 60 +f17 20 -f17 20 has +space 30 -space 60 >/dev/null
+run guard +right-cmd 40 -right-cmd 300 +f17 20 -f17 20 has +space 30 -space 60 >/dev/null
 expect "Space clicks after one key in a password field" "$(clicks)$(releases)$(is 'grid off')" = 111
 sleep 0.45
 # The click itself puts the keyboard into a password field: its release gets lost.
@@ -93,7 +95,7 @@ expect "moving into a password field stops" "$(moves)" = "$n"
 going=1 run guard -f16 20 +f16 100 -f16 60 +f17 20 open 40 =f17 -f17 60 +f16 100 -f16 >/dev/null
 expect "leaving a password field lets go too" "$(clicks)$(releases)" = 11
 expect "and moving goes on afterwards" "$(moves)" -ge 6
-run +f13 20 -f13 60 lock 80 +f16 60 -f16 20 +right-cmd 40 -right-cmd 60 >/dev/null
+run +f13 20 -f13 60 lock 80 +f16 60 -f16 20 +right-cmd 40 -right-cmd 300 >/dev/null
 expect "locking the screen ends everything" "$(moves)$(is 'free mode off')$(is 'grid off')" = 011
 run unlock 60 +f13 20 -f13 60 >/dev/null
 expect "unlocking it brings Keyhop back" "$(is 'free mode on')" = 1
