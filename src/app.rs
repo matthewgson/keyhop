@@ -464,6 +464,9 @@ extern "C" fn on_own_key(_: Id, e: Id) -> Id {
 /// any key during a `Detour`.
 pub fn hot_key(c: Combo, down: bool) {
     with(|a| {
+        if a.locked {
+            return;
+        }
         a.look();
         let (now, t) = (ffi::now(), Trigger::Key { code: c.0, mods: c.1 });
         if down && a.starts().any(|s| *s == t) {
@@ -471,7 +474,7 @@ pub fn hot_key(c: Combo, down: bool) {
             a.engine.start(now, t);
         } else if down && c.1 == carbon::FN {
             a.engine.press_with_fn(now, c.0);
-        } else if let Some(k) = a.engine.cfg.knob(t).filter(|_| !a.locked) {
+        } else if let Some(k) = a.engine.cfg.knob(t) {
             a.held_knob = down.then(|| (c.0, k, now + ffi::key_repeat().0));
             if down {
                 a.refresh();
