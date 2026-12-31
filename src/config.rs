@@ -683,6 +683,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_text_makes_it_panic() {
+        let (mut seed, whole) = (1u64, (DEFAULT.to_string() + CHANGED).chars().collect::<Vec<_>>());
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let odd: Vec<char> = "[]{}'\"=#,.\\\n -0e9äß🙂\t\u{0}".chars().collect();
+        for _ in 0..3000 {
+            // A piece of the file with some letters changed, gone or added.
+            let from = roll(whole.len());
+            let mut t = whole[from..(from + roll(1500)).min(whole.len())].to_vec();
+            for _ in 0..roll(6) {
+                let at = roll(t.len() + 1);
+                match roll(3) {
+                    0 if at < t.len() => drop(t.remove(at)),
+                    1 if at < t.len() => t[at] = odd[roll(odd.len())],
+                    _ => t.insert(at, odd[roll(odd.len())]),
+                }
+            }
+            let t: String = t.into_iter().collect();
+            parse(&t);
+            parse(&with(&t, &number(N::Speed, 700.0)));
+        }
+    }
+
+    #[test]
     fn a_link_to_the_settings_stays_one() {
         let d = std::env::temp_dir().join(format!("keyhop-link-{}", std::process::id()));
         std::fs::create_dir_all(d.join("dotfiles")).unwrap();

@@ -1046,7 +1046,7 @@ impl Wild {
                 self.act();
             }
             16 => {
-                let what = self.roll(6);
+                let what = self.roll(7);
                 self.log.push(format!("{:.2} event {what}", self.d.t));
                 match what {
                     0 => self.d.e.set_screens(vec![MAIN]),
@@ -1057,6 +1057,7 @@ impl Wild {
                         self.d.e.stop();
                         assert!(!self.d.e.wants_keys(), "after the lock: {:?}", self.log);
                     }
+                    6 => self.d.e.set_screens(vec![]),
                     4 => self.d.e.toggle_hints(self.d.t),
                     _ => self.d.e.toggle_free(self.d.t),
                 }
