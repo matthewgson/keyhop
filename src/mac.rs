@@ -205,7 +205,12 @@ impl Mac {
         match new {
             Ok(q) => drop((self.failed.remove(uid), self.quiet.insert(uid.into(), q))),
             Err(e) => {
-                eprintln!("keyhop: the sound of an output cannot be made quieter: {e:?}");
+                let why = match e {
+                    Loud::Asking => "it waits for the answer to macOS's question whether Keyhop may record system audio",
+                    Loud::Forbidden => "macOS does not allow it. See System Settings: Privacy & Security, System Audio Recording",
+                    Loud::Failed => "macOS does not do it",
+                };
+                eprintln!("keyhop: the sound of an output cannot be made quieter: {why}");
                 self.quiet.remove(uid);
                 if e == Loud::Failed {
                     let times = self.failed.get(uid).map_or(0, |f| f.0 + 1);
