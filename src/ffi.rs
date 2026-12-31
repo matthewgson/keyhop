@@ -237,9 +237,12 @@ pub fn string(o: Id) -> Option<String> {
     if o.is_null() || unsafe { CFGetTypeID(o) != CFStringGetTypeID() } { None } else { text(o) }
 }
 pub fn text(s: Id) -> Option<String> {
-    let mut b = [0u8; 256];
-    let ok = unsafe { CFStringGetCString(s, b.as_mut_ptr(), b.len() as isize, UTF8) } != 0;
-    ok.then(|| CStr::from_bytes_until_nul(&b).ok().map(|c| c.to_string_lossy().into_owned())).flatten()
+    // Most are short. For the others, there has to be more room.
+    [1 << 8, 1 << 12, 1 << 16, 1 << 20].into_iter().find_map(|n| {
+        let mut b = vec![0u8; n];
+        let ok = unsafe { CFStringGetCString(s, b.as_mut_ptr(), n as isize, UTF8) } != 0;
+        ok.then(|| CStr::from_bytes_until_nul(&b).ok().map(|c| c.to_string_lossy().into_owned())).flatten()
+    })
 }
 
 // --- The main run loop ----------------------------------------------------------------------
@@ -697,5 +700,12 @@ mod tests {
     #[test]
     fn nothing_is_not_released() {
         assert!(Cf::own(NIL).is_none() && Cf::keep(NIL).is_none());
+    }
+
+    #[test]
+    fn a_long_text_is_not_an_empty_one() {
+        for n in [0, 255, 256, 5000] {
+            assert_eq!(text(cfstr(&"ä".repeat(n)).id()).map(|t| t.chars().count()), Some(n));
+        }
     }
 }
