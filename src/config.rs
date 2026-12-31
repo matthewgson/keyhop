@@ -532,7 +532,11 @@ fn row(v: &Value) -> Result<Vec<(char, u16)>, String> {
     Ok(match v {
         Value::Arr(_) => {
             let one = |s: &str| keys::code(s).zip(s.to_ascii_uppercase().chars().last()).map(|(k, c)| (c, k)).ok_or(format!("'{s}' is not a key"));
-            texts(v)?.into_iter().map(one).collect::<Result<_, _>>()?
+            let keys: Vec<(char, u16)> = texts(v)?.into_iter().map(one).collect::<Result<_, _>>()?;
+            if let Some(i) = (1..keys.len()).find(|&i| keys[..i].iter().any(|k| k.1 == keys[i].1)) {
+                return Err(format!("'{}' is there twice", keys::name_of(keys[i].1)));
+            }
+            keys
         }
         v => keys::row(v.str().unwrap_or_default())?,
     })
@@ -627,7 +631,12 @@ pub fn keys_to(c: &Config, d: &'static Keys, names: &str) -> (Vec<Change>, Strin
 /// Write settings into the user's file, starting it if there is none. If that made a new mistake, the
 /// file stays as it was.
 pub fn save(changes: &[Change]) -> Result<(), String> {
-    let p = path();
+    save_to(path(), changes)
+}
+
+fn save_to(p: PathBuf, changes: &[Change]) -> Result<(), String> {
+    // A link to somebody's collection of settings must stay one.
+    let p = p.canonicalize().unwrap_or(p);
     let fail = |e: std::io::Error| format!("{}: {e}", p.display());
     let old = match std::fs::read_to_string(&p) {
         Ok(t) => t,
@@ -661,6 +670,27 @@ only = { 'My Keyboard' = { esc = '`' } }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_to_the_settings_stays_one() {
+        let d = std::env::temp_dir().join(format!("keyhop-link-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("dotfiles")).unwrap();
+        let (real, link) = (d.join("dotfiles/keyhop.toml"), d.join("keyhop.toml"));
+        std::fs::write(&real, "# Mine.\n[free]\nspeed = 900\n").unwrap();
+        std::os::unix::fs::symlink("dotfiles/keyhop.toml", &link).unwrap();
+        save_to(link.clone(), &[number(N::Speed, 1000.0)]).unwrap();
+        let (is_link, text) = (link.is_symlink(), std::fs::read_to_string(&real).unwrap());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(is_link);
+        assert_eq!(text, "# Mine.\n[free]\nspeed = 1000\n");
+    }
+
+    #[test]
+    fn a_key_can_be_only_one_label() {
+        for bad in ["[hints]\nkeys = 'aba'", "[hints]\nkeys = ['a', 'b', 'a']", "[grid]\nsecond = { cols = 2, rows = 1, keys = ['f1', 'f1'] }"] {
+            assert_eq!(parse(bad).1.len(), 1, "{bad}");
+        }
+    }
 
     #[test]
     fn a_fourth_level_and_keys_that_share_a_cell() {
