@@ -172,6 +172,11 @@ impl Mods {
         let bit = |(i, m): (usize, &(&str, u16, u64, u64))| if flags & m.2 != 0 { 1 << i } else { 0 };
         Mods(MODS.iter().enumerate().map(bit).sum())
     }
+    /// These without the ones of whose kind, left or right, none is down according to the flags.
+    pub fn still(self, flags: u64) -> Mods {
+        let gone = |(i, m): (usize, &(&str, u16, u64, u64))| if flags & m.3 == 0 { 1 << i } else { 0 };
+        self.without(Mods(MODS.iter().enumerate().map(gone).sum()))
+    }
     /// The flags of an event made while these are down.
     pub fn flags(self) -> u64 {
         MODS.iter().enumerate().filter(|(i, _)| self.0 & 1 << i != 0).fold(0, |f, (_, m)| f | m.2 | m.3)

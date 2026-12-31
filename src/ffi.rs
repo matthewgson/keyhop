@@ -75,6 +75,7 @@ unsafe extern "C" {
     fn CGEventSourceCreate(state: i32) -> Id;
     fn CGEventSourceSetLocalEventsSuppressionInterval(src: Id, secs: f64);
     fn CGEventSourceButtonState(s: i32, button: u32) -> bool;
+    fn CGEventSourceFlagsState(s: i32) -> u64;
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventCreateKeyboardEvent(src: Id, key: u16, down: bool) -> Id;
     fn CGEventCreateMouseEvent(src: Id, kind: u32, at: Point, button: u32) -> Id;
@@ -488,10 +489,16 @@ pub fn key_event(code: u16, down: bool, repeat: bool, flags: u64) -> Id {
 
 /// Press a key and let go of it.
 pub fn press(code: u16, flags: u64) {
-    for down in [true, false] {
-        if let Some(e) = Cf::own(key_event(code, down, false, flags)) {
-            unsafe { CGEventPost(0, e.0) };
-        }
+    post_key(code, true, flags);
+    let_go(code, flags);
+}
+/// Only the second half of that.
+pub fn let_go(code: u16, flags: u64) {
+    post_key(code, false, flags);
+}
+fn post_key(code: u16, down: bool, flags: u64) {
+    if let Some(e) = Cf::own(key_event(code, down, false, flags)) {
+        unsafe { CGEventPost(0, e.0) };
     }
 }
 
@@ -502,6 +509,9 @@ pub fn guarded() -> bool {
 
 pub fn button_is_down(b: u32) -> bool {
     unsafe { CGEventSourceButtonState(1, b) }
+}
+pub fn flags_now() -> u64 {
+    unsafe { CGEventSourceFlagsState(1) }
 }
 pub fn key_is_down(code: u16) -> bool {
     unsafe { CGEventSourceKeyState(1, code) }

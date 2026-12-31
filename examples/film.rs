@@ -341,7 +341,7 @@ impl Film {
                 }
                 Act::Scroll { y, .. } => self.desk.scroll = (self.desk.scroll - f64::from(y)).clamp(0.0, 900.0),
                 Act::Look(ask) => self.asked = Some((self.t + 0.04, ask)),
-                Act::Key { .. } | Act::Beep => {}
+                Act::Key { .. } | Act::KeyUp { .. } | Act::Beep => {}
             }
         }
     }

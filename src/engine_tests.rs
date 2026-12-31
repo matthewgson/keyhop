@@ -899,3 +899,214 @@ fn a_modifier_that_is_a_key_when_alone_still_works_when_held() {
     d.modifier("left-ctrl", false).wait(0.5);
     assert_eq!(escs(&d), 1);
 }
+
+#[test]
+fn an_arrow_made_with_fn_is_let_go_of() {
+    // Fn+H, and another key that repeats instead of it. Its own release comes as that of the arrow.
+    let mut d = Desk::new(config::CHANGED);
+    d.modifier("fn", true);
+    assert_eq!(d.e.swap(d.t, 4, true, false), code("left"));
+    assert!(!d.e.key(d.t, 123, true, false));
+    for _ in 0..100 {
+        d.wait(0.09).down("a");
+        d.e.swap(d.t, 0, true, true);
+    }
+    assert_eq!(d.e.swap(d.t, 4, false, false), code("left"), "still known after nine seconds");
+    assert!(!d.e.key(d.t, 123, false, false));
+    d.up("a");
+    // The release that nobody hears, because macOS turned the tap off or the keyboard is gone.
+    d.e.swap(d.t, 4, true, false);
+    d.e.key(d.t, 123, true, false);
+    d.modifier("fn", false).wait(5.0);
+    let ups = |d: &mut Desk| std::mem::take(&mut d.acts).iter().filter(|a| matches!(a, Act::KeyUp { code: 123, .. })).count();
+    assert_eq!(ups(&mut d), 1);
+    // While it is held it stays, also with key repeat turned off.
+    d.modifier("fn", true);
+    d.e.swap(d.t, 4, true, false);
+    d.e.key(d.t, 123, true, false);
+    for _ in 0..20 {
+        d.e.check_held(d.t, |c| c == 4);
+        d.wait(0.6);
+    }
+    assert_eq!(ups(&mut d), 0);
+    d.e.stop();
+    d.acts.extend(d.e.take());
+    assert_eq!(ups(&mut d), 1);
+}
+
+#[test]
+fn a_modifier_whose_release_got_lost_does_not_stay() {
+    let mut d = Desk::new(config::CHANGED);
+    d.modifier("fn", true).modifier("left-cmd", true);
+    // The screen is locked, and both are let go of there.
+    d.e.stop();
+    assert!(!d.e.with_fn() && !d.e.wants_keys() && d.e.modifiers().empty());
+    assert_eq!(d.e.swap(d.t, 4, true, false), None, "an H, not an arrow");
+    // macOS says that only a Shift is down.
+    d.modifier("fn", true).modifier("right-shift", true);
+    d.e.modifiers_now(Mods::named("left-shift").flags());
+    assert_eq!(d.e.modifiers(), Mods::named("right-shift"));
+    assert!(!d.e.wants_keys());
+}
+
+// --- Whatever happens, nothing stays down ------------------------------------------------------
+
+/// A keyboard, an app and the engine between them, wired as `app.rs` does it. `held` is what fingers hold, `app` what
+/// the app believes to be down, and `buttons` the same of the mouse.
+struct Wild {
+    d: Desk,
+    seed: u64,
+    held: Vec<u16>,
+    app: Vec<u16>,
+    buttons: Vec<Button>,
+    /// What the last steps were, to find out how it came to this.
+    log: Vec<String>,
+}
+
+impl Wild {
+    fn new(settings: &str, seed: u64) -> Wild {
+        Wild { d: Desk::new(settings), seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, held: vec![], app: vec![], buttons: vec![], log: vec![] }
+    }
+    fn roll(&mut self, n: usize) -> usize {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 20) as usize % n
+    }
+    fn gets(&mut self, code: u16, down: bool) {
+        self.app.retain(|c| *c != code);
+        if down {
+            self.app.push(code);
+        }
+    }
+    /// Carry out what the engine wants.
+    fn act(&mut self) {
+        self.d.acts.extend(self.d.e.take());
+        for a in std::mem::take(&mut self.d.acts) {
+            match a {
+                Act::Press { button, .. } => {
+                    self.buttons.retain(|b| *b != button);
+                    self.buttons.push(button);
+                }
+                Act::Release { button, .. } => self.buttons.retain(|b| *b != button),
+                Act::KeyUp { code, .. } => self.gets(code, false),
+                Act::Look(ask) => self.d.e.targets(ask, &[Rect::new(100.0, 100.0, 40.0, 20.0), Rect::new(300.0, 100.0, 40.0, 20.0)]),
+                _ => {}
+            }
+        }
+    }
+    /// A key as the tap hands it on. Without the tap, the app gets it as it is.
+    fn key(&mut self, code: u16, down: bool, repeat: bool) {
+        if !self.d.e.wants_keys() {
+            return self.gets(code, down);
+        }
+        let to = self.d.e.swap(self.d.t, code, down, repeat);
+        if !self.d.e.key(self.d.t, to.unwrap_or(code), down, repeat) {
+            self.gets(to.unwrap_or(code), down);
+        }
+        self.act();
+    }
+    fn wait(&mut self, secs: f64) {
+        if self.held.is_empty() {
+            self.d.wait(secs);
+            return self.act();
+        }
+        // The key pressed last repeats.
+        let end = self.d.t + secs;
+        while self.d.t < end {
+            let step = (end - self.d.t).min(0.09);
+            self.d.wait(step);
+            self.act();
+            if let Some(k) = self.held.last().copied().filter(|_| step > 0.08) {
+                self.key(k, true, true);
+            }
+        }
+    }
+    fn step(&mut self, keys: &[u16], lost: bool) {
+        const MODIFIERS: [&str; 6] = ["left-cmd", "right-opt", "left-shift", "left-ctrl", "fn", "right-shift"];
+        match self.roll(20) {
+            0..=6 => {
+                let k = keys[self.roll(keys.len())];
+                if !self.held.contains(&k) {
+                    self.log.push(format!("{:.2} {} down", self.d.t, crate::keys::name_of(k)));
+                    self.held.push(k);
+                    self.key(k, true, false);
+                }
+            }
+            7..=11 if !self.held.is_empty() => {
+                let k = self.roll(self.held.len());
+                self.up(k, lost);
+            }
+            12..=15 => {
+                let m = Mods::named(MODIFIERS[self.roll(6)]);
+                let down = !self.d.e.mods.has(m);
+                self.log.push(format!("{:.2} {} {}", self.d.t, m.name(), if down { "down" } else { "up" }));
+                let all = if down { self.d.e.mods.with(m) } else { self.d.e.mods.without(m) };
+                self.d.e.modifier(self.d.t, m, down, all, self.d.others);
+                self.act();
+            }
+            16 => {
+                let what = self.roll(6);
+                self.log.push(format!("{:.2} event {what}", self.d.t));
+                match what {
+                    0 => self.d.e.set_screens(vec![MAIN]),
+                    1 => self.d.e.set_screens(vec![Rect::new(-1728.0, -300.0, 1728.0, 1117.0), MAIN]),
+                    2 => self.d.e.rest_free(),
+                    // Locked: the modifiers are let go of there.
+                    3 => {
+                        self.d.e.stop();
+                        assert!(!self.d.e.wants_keys(), "after the lock: {:?}", self.log);
+                    }
+                    4 => self.d.e.toggle_hints(self.d.t),
+                    _ => self.d.e.toggle_free(self.d.t),
+                }
+                self.act();
+            }
+            _ => {
+                let secs = [0.01, 0.05, 0.3, 4.0][self.roll(4)];
+                self.log.push(format!("{:.2} wait {secs}", self.d.t));
+                self.wait(secs);
+            }
+        }
+    }
+    /// Let go of one key. `lost`: now and then, Keyhop does not hear of it.
+    fn up(&mut self, i: usize, lost: bool) {
+        let k = self.held.remove(i);
+        let gone = lost && self.d.e.wants_keys() && self.roll(4) == 0;
+        self.log.push(format!("{:.2} {} up{}", self.d.t, crate::keys::name_of(k), if gone { ", lost" } else { "" }));
+        if gone {
+            // As when macOS turns the tap off: the app gets it as it is.
+            self.gets(k, false);
+            self.d.e.rest_free();
+            self.act();
+        } else {
+            self.key(k, false, false);
+        }
+    }
+}
+
+#[test]
+fn nothing_stays_down_after_every_key_is_up() {
+    // Not both Fn+H and the arrow that it stands for: which of the two was let go of is not known.
+    let keys: Vec<u16> = ["h", "j", "l", "a", "s", "q", "space", "esc", "tab", "backspace", "up", "f5"].map(|k| code(k).unwrap()).into();
+    let arrows = config::CHANGED.to_string() + "[free.keys]\nup = ['k', 'up']";
+    for (settings, lost) in [("", false), (config::CHANGED, false), (&arrows, false), (config::CHANGED, true), (&arrows, true)] {
+        for seed in 1..=400 {
+            let mut w = Wild::new(settings, seed);
+            for _ in 0..60 {
+                w.step(&keys, lost);
+            }
+            while !w.held.is_empty() {
+                w.up(0, lost);
+            }
+            let left = w.d.e.mods;
+            w.d.e.modifier(w.d.t, left, false, Mods::NONE, 0);
+            w.wait(4.0);
+            let story = || format!("seed {seed}, lost {lost}: {:#?}", &w.log[w.log.len().saturating_sub(25)..]);
+            assert!(w.app.is_empty(), "the app still holds {:?}: {}", w.app.iter().map(|c| crate::keys::name_of(*c)).collect::<Vec<_>>(), story());
+            assert!(w.buttons.is_empty(), "a mouse button is down: {}", story());
+            assert!(!w.d.e.moving(w.d.t) && w.d.e.free.as_ref().is_none_or(|f| f.down.is_empty()), "the pointer runs away: {}", story());
+            assert!(w.d.e.active() || !w.d.e.wants_keys(), "it still listens: {}", story());
+        }
+    }
+}

@@ -39,6 +39,8 @@ pub enum Act {
     Scroll { x: i32, y: i32, flags: u64 },
     /// Press a key and let go of it.
     Key { code: u16, flags: u64 },
+    /// Let go of a key that an app got in place of another, whose own release will not come.
+    KeyUp { code: u16, flags: u64 },
     /// Find out what can be clicked, and answer with `targets` and this number.
     Look(u32),
     /// Nothing there.
@@ -111,6 +113,8 @@ struct Swapped {
     code: u16,
     to: u16,
     at: f64,
+    /// Whether an app got it. `key`, which always comes next, finds out.
+    passed: Option<bool>,
 }
 
 pub struct Engine {
@@ -274,6 +278,15 @@ impl Engine {
         self.flush(now);
     }
 
+    /// What macOS says about the modifiers when a release may have got lost. A stale Fn would turn letters into arrows.
+    pub fn modifiers_now(&mut self, flags: u64) {
+        let still = self.mods.still(flags);
+        if still != self.mods {
+            self.mods = still;
+            self.not_a_tap();
+        }
+    }
+
     /// Something else happened while a modifier was down.
     pub fn not_a_tap(&mut self) {
         (self.armed, self.alone, self.tapped, self.waiting) = (None, None, None, None);
@@ -295,21 +308,32 @@ impl Engine {
 
     /// What a key is instead, because Fn was down when it was pressed.
     pub fn swap(&mut self, now: f64, code: u16, down: bool, repeat: bool) -> Option<u16> {
+        if down {
+            // Of several keys that are down, only the last one repeats, whether or not it is a changed one.
+            self.swapped.iter_mut().for_each(|s| s.at = now);
+        }
         if down && !repeat {
-            self.swapped.retain(|s| s.code != code); // Its release got lost.
+            self.let_go_of_swapped(|s| s.code == code); // Its release got lost.
             if self.with_fn() {
                 let to = self.cfg.with_fn.iter().find(|k| k.0 == code)?.1;
-                self.swapped.push(Swapped { code, to, at: now });
+                self.swapped.push(Swapped { code, to, at: now, passed: None });
             }
         }
         let to = self.swapped.iter().find(|s| s.code == code)?.to;
-        if down {
-            // Of several keys that are down, only the last one repeats.
-            self.swapped.iter_mut().for_each(|s| s.at = now);
-        } else {
+        if !down {
             self.swapped.retain(|s| s.code != code);
         }
         Some(to)
+    }
+
+    /// Forget these changed keys. An app that got one must also get its release, or it would stay down there for good.
+    fn let_go_of_swapped(&mut self, which: impl Fn(&Swapped) -> bool) {
+        let (gone, kept) = std::mem::take(&mut self.swapped).into_iter().partition(|s| which(s));
+        self.swapped = kept;
+        let gone: Vec<Swapped> = gone;
+        for s in gone.iter().filter(|s| s.passed == Some(true)) {
+            self.out.push(Act::KeyUp { code: s.to, flags: self.mods.flags() | own_flags(s.to) });
+        }
     }
 
     /// The same key by way of a hot key, in a password field: it only says that it was pressed.
@@ -399,6 +423,9 @@ impl Engine {
             };
             if took {
                 self.eaten.push(Eaten { code, at: now, seen: false });
+            }
+            if let Some(s) = self.swapped.iter_mut().find(|s| s.to == code && s.passed.is_none()) {
+                s.passed = Some(!took);
             }
             took
         };
@@ -781,10 +808,10 @@ impl Engine {
         // A release that never comes must not keep Keyhop listening for good.
         if self.active() {
             self.eaten.iter_mut().for_each(|e| e.at = now);
-        } else {
-            self.eaten.retain(|e| now - e.at < 3.0);
+            self.swapped.iter_mut().filter(|s| s.passed != Some(true)).for_each(|s| s.at = now);
         }
-        self.swapped.retain(|s| now - s.at < 3.0);
+        self.let_go_of_swapped(|s| now - s.at >= 3.0);
+        self.eaten.retain(|e| now - e.at < 3.0);
     }
 
     /// When to call `tick` next.
@@ -824,8 +851,10 @@ impl Engine {
                 false => {}
             }
         }
+        // One that is still held does not get old, also if no key repeats.
+        self.swapped.iter_mut().filter(|s| is_down(s.code)).for_each(|s| s.at = now);
         for c in up {
-            self.swapped.retain(|s| s.to != c);
+            self.let_go_of_swapped(|s| s.to == c);
             self.key(now, c, false, false);
         }
     }
@@ -836,14 +865,16 @@ impl Engine {
         View { grid, hints, free: self.free.is_some(), down: self.free.as_ref().is_some_and(|f| f.button.is_some()) }
     }
 
-    /// Back to nothing: the button up, the grid and free mode off.
+    /// Back to nothing: the button up, the grid and free mode off. No modifier either: behind a locked screen, nobody
+    /// hears its release.
     pub fn stop(&mut self) {
         self.hide();
         self.not_a_tap();
         self.rest_free();
         self.free = None;
+        self.let_go_of_swapped(|_| true);
         self.eaten.clear();
-        self.swapped.clear();
+        self.mods = Mods::NONE;
         let rest: Vec<Act> = self.queue.drain(..).map(|(_, a)| a).filter(|a| matches!(a, Act::Release { .. })).collect();
         self.out.extend(rest);
     }

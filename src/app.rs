@@ -355,7 +355,9 @@ extern "C" fn on_modifier(_: Id, kind: u32, e: Id, _: Id) -> Id {
         if turned_off(kind) {
             eprintln!("keyhop: macOS turned the modifier tap off (kind {kind:x})");
             a.engine.rest_free();
+            a.engine.modifiers_now(ffi::flags_now());
             a.taps.iter().for_each(|t| t.0.enable(true));
+            a.settle();
             return;
         }
         if a.locked {
@@ -815,6 +817,8 @@ impl App {
         self.tick_levels(now);
         if self.remap_at.iter().any(|t| *t <= now) {
             self.remap_at.retain(|t| *t > now);
+            // After sleep, or without a keyboard that was there, a release may be missing.
+            self.engine.modifiers_now(ffi::flags_now());
             self.remap(!self.locked);
         }
         if self.redraw_at.is_some_and(|t| t <= now) {
@@ -1019,6 +1023,7 @@ impl App {
             Act::Release { at, button, clicks, flags } => self.mouse.post(kind(button, [2, 4, 26]), at, number(button), clicks, flags, Point::default()),
             Act::Scroll { x, y, flags } => self.mouse.scroll(x, y, flags),
             Act::Key { code, flags } => ffi::press(code, flags),
+            Act::KeyUp { code, flags } => ffi::let_go(code, flags),
             Act::Beep => ffi::beep(),
             Act::Look(ask) => {
                 let (front, screens) = (ffi::front_app(), self.engine.screens().to_vec());
