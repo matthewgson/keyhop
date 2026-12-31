@@ -525,7 +525,7 @@ pub fn set_keys(i: usize, names: &str) -> Result<(), String> {
 
 /// Every setting of the window as it is by default. The file as it was stays beside the new one.
 pub fn set_defaults() {
-    let c = config::parse("").0;
+    let c = config::defaults();
     let file = config::path();
     let _ = std::fs::copy(&file, file.with_extension("toml.old"));
     let differ = |d: &config::Keys| with(|a| a.engine.cfg.names(d)) != Some(c.names(d));
@@ -1107,9 +1107,12 @@ impl App {
         if self.unsaved.is_empty() {
             return;
         }
+        // If somebody has edited the file since, `refresh` still has to see that.
+        let known = changed_at() == self.stamp;
         let changes: Vec<_> = std::mem::take(&mut self.unsaved).into_iter().map(|(n, v)| config::number(n, v)).collect();
         match config::save(&changes) {
-            Ok(()) => self.stamp = changed_at(),
+            Ok(()) if known => self.stamp = changed_at(),
+            Ok(()) => {}
             Err(e) => eprintln!("keyhop: the settings were not saved: {e}"),
         }
     }

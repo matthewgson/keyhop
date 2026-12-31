@@ -283,6 +283,12 @@ impl Config {
         let d = &NUMS[n as usize];
         self.nums[n as usize] = v.clamp(d.min, d.max);
     }
+    /// With Reduce Motion in macOS, nothing moves unless the user asks for it.
+    fn calm(&mut self) {
+        if !self.moves && crate::layer::calm() {
+            self.set(N::Effects, 0.0);
+        }
+    }
     pub fn free_act(&self, code: u16) -> Option<FreeAct> {
         self.free.iter().find(|(c, _)| *c == code).map(|(_, a)| *a)
     }
@@ -331,13 +337,18 @@ pub fn load() -> (Config, Vec<String>) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => parse(""),
         Err(e) => (parse("").0, vec![format!("{}: {e}", path().display())]),
     };
-    if !c.moves && crate::layer::calm() {
-        c.set(N::Effects, 0.0);
-    }
+    c.calm();
     if crate::remap::are_off() {
         (c.change, c.without, c.only, c.alone, c.with_fn, c.off) = Default::default();
     }
     (c, wrong)
+}
+
+/// What there is without any settings of the user's.
+pub fn defaults() -> Config {
+    let mut c = parse("").0;
+    c.calm();
+    c
 }
 
 pub fn parse(text: &str) -> (Config, Vec<String>) {
