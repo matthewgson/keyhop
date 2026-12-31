@@ -40,7 +40,7 @@ pub fn help() -> i32 {
     // Whether the running Keyhop has it. This one, in a terminal, would be told about the terminal.
     let works = || ipc::send(&["status".into()]).is_some_and(|r| r.0 == 0);
     if works() || ffi::trusted(true) {
-        println!("granted"); // For scripts that wait for it.
+        say!("granted"); // For scripts that wait for it.
         return 0;
     }
     let app = std::env::current_exe().and_then(std::fs::canonicalize).ok();
@@ -64,6 +64,6 @@ pub fn help() -> i32 {
     while !works() && !ffi::trusted(false) {
         std::thread::sleep(Duration::from_millis(500));
     }
-    println!("granted");
+    say!("granted");
     0
 }

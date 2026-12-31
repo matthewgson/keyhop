@@ -1,5 +1,12 @@
 //! Keyhop: the pointer, from the keyboard. See README.md.
 
+/// Like println!, which panics when the reader (`| head`) has gone.
+macro_rules! say {
+    ($($t:tt)*) => {
+        drop(std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))))
+    };
+}
+
 mod above;
 mod app;
 mod board;
@@ -56,7 +63,7 @@ fn main() {
         Some("trusted") => i32::from(!ffi::trusted(false)),
         Some("check-config") => check(args.get(1)),
         Some("defaults") => {
-            print!("{}", config::DEFAULT);
+            say!("{}", config::DEFAULT.trim_end());
             0
         }
         Some("keyboards") => {
@@ -74,11 +81,11 @@ fn main() {
         Some("targets") => measure(args.get(1)),
         Some("draw") => draw(&args[1..]),
         Some("--version" | "version") => {
-            println!("keyhop {}", env!("CARGO_PKG_VERSION"));
+            say!("keyhop {}", env!("CARGO_PKG_VERSION"));
             0
         }
         None | Some("help" | "--help" | "-h") => {
-            println!("{HELP}");
+            say!("{HELP}");
             0
         }
         Some(_) => ipc::ask(&args),
@@ -109,7 +116,7 @@ fn change_keys(what: Option<&str>) -> i32 {
     }
     if ipc::send(&["reload".into()]).is_none_or(|r| r.0 == ipc::WAITS) && what == Some("on") {
         remap::apply(&config::load().0, false, None);
-        println!("Keyhop is not running. Until it is, only the changes of `without-keyhop` are there.");
+        say!("Keyhop is not running. Until it is, only the changes of `without-keyhop` are there.");
     }
     0
 }
@@ -120,7 +127,7 @@ fn measure(pid: Option<&String>) -> i32 {
     for _ in 0..3 {
         let screens: Vec<_> = ffi::screens().iter().map(|s| s.0).collect();
         let r = targets::read(pid.unwrap_or_else(ffi::front_app), pid.is_some(), &screens);
-        println!("{} targets, {} elements asked, web page {}, {:.1} ms", r.found.len(), r.asked, if r.web { "yes" } else { "no" }, r.took.as_secs_f64() * 1e3);
+        say!("{} targets, {} elements asked, web page {}, {:.1} ms", r.found.len(), r.asked, if r.web { "yes" } else { "no" }, r.took.as_secs_f64() * 1e3);
     }
     0
 }
@@ -131,8 +138,8 @@ fn check(file: Option<&String>) -> i32 {
         Some(Err(e)) => vec![e.to_string()],
         None => config::load().1,
     };
-    wrong.iter().for_each(|w| println!("{w}"));
-    println!("{}: {} problem(s)", file.map_or_else(|| config::path().display().to_string(), Clone::clone), wrong.len());
+    wrong.iter().for_each(|w| say!("{w}"));
+    say!("{}: {} problem(s)", file.map_or_else(|| config::path().display().to_string(), Clone::clone), wrong.len());
     i32::from(!wrong.is_empty())
 }
 

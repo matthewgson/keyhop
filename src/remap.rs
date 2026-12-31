@@ -328,13 +328,13 @@ pub fn drain(list: u32) {
 /// The keyboards by name, and what they have been told. For `keyhop keyboards`.
 pub fn list(cfg: &Config) {
     if are_off() {
-        println!("Every key is itself. To change that: keyhop keys on");
+        say!("Every key is itself. To change that: keyhop keys on");
     }
     each(|s, id, name| {
-        println!("{name}: {} keys changed", told(s).len());
+        say!("{name}: {} keys changed", told(s).len());
         for (from, _) in in_the_way(&system(id), &wanted(cfg, name, true)) {
             let key = keys::usage_name(from);
-            println!("    But System Settings changes {key} first. To end that: keyhop keys on");
+            say!("    But System Settings changes {key} first. To end that: keyhop keys on");
         }
     });
 }
